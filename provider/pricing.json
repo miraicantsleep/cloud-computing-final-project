@@ -1,0 +1,119 @@
+{
+  "pricing_basis": [
+    "All prices are USD per hour, taken from AWS us-east-1 on-demand list prices.",
+    "VM: 0.0104 per GiB of RAM, the EC2 t3 Linux on-demand rate (t3.nano 0.5 GiB = 0.0052, t3.micro 1 GiB = 0.0104, t3.small 2 GiB = 0.0208). https://aws.amazon.com/ec2/pricing/on-demand/ (per-instance figures: https://instances.vantage.sh/aws/ec2/t3.micro)",
+    "Container: 0.04048 per reserved vCPU, the Fargate Linux/x86 rate of 0.000011244 per vCPU-second times 3600. https://aws.amazon.com/fargate/pricing/",
+    "Container hosts: the VMs the container service runs containers on use the type container-host, priced 0, so a customer is not charged for the container and its host. container-host is only for the container service.",
+    "Tunnel: 0.0225, the price of an Application Load Balancer hour. https://aws.amazon.com/elasticloadbalancing/pricing/",
+    "Lines marked (usage) are not charged: the VMs and containers behind them are already charged. They show the same use at three levels (VMs, containers, app requests) and how many VM-hours each node hosted."
+  ],
+  "flavors": [
+    {
+      "name": "tiny",
+      "vcpus": 1,
+      "mem_mb": 256,
+      "disk_gb": 2,
+      "price_per_hour": 0.0026
+    },
+    {
+      "name": "small",
+      "vcpus": 1,
+      "mem_mb": 512,
+      "disk_gb": 5,
+      "price_per_hour": 0.0052
+    },
+    {
+      "name": "medium",
+      "vcpus": 2,
+      "mem_mb": 1024,
+      "disk_gb": 10,
+      "price_per_hour": 0.0104
+    },
+    {
+      "name": "container-host",
+      "vcpus": 2,
+      "mem_mb": 1024,
+      "disk_gb": 10,
+      "price_per_hour": 0
+    }
+  ],
+  "api": "http://127.0.0.1:36100",
+  "interval_minutes": 5,
+  "db": "/var/lib/vdc-meter/meter.db",
+  "metrics": [
+    {
+      "name": "container-vcpu-hours",
+      "label": "Containers",
+      "unit": "vCPU-hour",
+      "price": 0.04048,
+      "description": "Each running container, per hour, times the vCPUs it reserves (0.5 unless set at creation).",
+      "source": "command",
+      "command": "python3 \"${VDC_METER_DIR:?set VDC_METER_DIR to provider/meter in the repo}\"/container_usage.py vcpu-hours",
+      "kind": "gauge",
+      "per": "hour"
+    },
+    {
+      "name": "tunnel-hours",
+      "label": "Public tunnels",
+      "unit": "tunnel-hour",
+      "price": 0.0225,
+      "description": "Each public tunnel to a VM, per hour it is open.",
+      "source": "tunnels",
+      "kind": "gauge",
+      "per": "hour"
+    },
+    {
+      "name": "container-hours",
+      "label": "Containers running (usage)",
+      "unit": "container-hour",
+      "price": 0,
+      "description": "Usage only, not charged. Running containers per hour, whatever their vCPU.",
+      "source": "command",
+      "command": "python3 \"${VDC_METER_DIR:?set VDC_METER_DIR to provider/meter in the repo}\"/container_usage.py container-hours",
+      "kind": "gauge",
+      "per": "hour"
+    },
+    {
+      "name": "vm-hours-by-node",
+      "label": "VM-hours per node (usage)",
+      "unit": "VM-hour",
+      "price": 0,
+      "description": "Usage only, not charged (VMs are charged by their machine type). Running VMs per hour; the VM column is the node that hosts them.",
+      "source": "command",
+      "command": "python3 \"${VDC_METER_DIR:?set VDC_METER_DIR to provider/meter in the repo}\"/vms_by_node.py",
+      "kind": "gauge",
+      "per": "hour"
+    },
+    {
+      "name": "paas-app-replica-hours",
+      "label": "PaaS app replicas (usage)",
+      "unit": "replica-hour",
+      "price": 0,
+      "description": "Usage only, not charged. Running replicas of each PaaS app, per hour; the VM column is the app.",
+      "source": "command",
+      "command": "python3 \"${VDC_METER_DIR:?set VDC_METER_DIR to provider/meter in the repo}\"/app_usage.py app-hours",
+      "kind": "gauge",
+      "per": "hour"
+    },
+    {
+      "name": "paas-app-requests",
+      "label": "PaaS app requests (usage)",
+      "unit": "request",
+      "price": 0,
+      "description": "Usage only, not charged. Requests to each PaaS app since the last reading; the VM column is the app.",
+      "source": "command",
+      "command": "python3 \"${VDC_METER_DIR:?set VDC_METER_DIR to provider/meter in the repo}\"/app_usage.py requests",
+      "kind": "amount"
+    },
+    {
+      "name": "saas-customer-requests",
+      "label": "SaaS customer requests (usage)",
+      "unit": "request",
+      "price": 0,
+      "description": "Usage only, not charged. Requests per SaaS customer of each app, from the X-Customer header the app returns; the VM column is app/customer, and - means no customer.",
+      "source": "command",
+      "command": "python3 \"${VDC_METER_DIR:?set VDC_METER_DIR to provider/meter in the repo}\"/app_usage.py customers",
+      "kind": "amount"
+    }
+  ]
+}
