@@ -41,8 +41,12 @@ export VDC_PASS='<password>'
 
 ## 3. Known Kit Finding: Jump Host (`45222`) to Spoke-Hosted Guests
 
-During verification from `<campus-pc>`, direct guest SSH (`ssh -p 460xx`) worked for all guests, and cross-tenant isolation on the jump host (`t-<tenant>` → another tenant's subnet) was properly refused. However, `ssh -J t-<tenant>@<lab-pc>:45222` to a guest scheduled on a **spoke** (`hv202`) timed out, while `root` on `hub` could reach the same guest immediately.
+During verification from `<campus-pc>`, direct guest SSH (`ssh -p 460xx`) worked for all guests, and cross-tenant isolation on the jump host (`t-<tenant>` → another tenant's subnet) was properly refused. However, `ssh -J t-<tenant>@<lab-pc>:45222` only succeeded for guests running locally on `hub`, and timed out for guests scheduled on a **spoke** (`hv201`, `hv202`):
 
-- **Cause observed in `hub` (`table inet lab_fw`, `chain output`):**
-  `hubctl` restricts each `t-<tenant>` account using `meta skuid <uid> ct state new ip daddr <tenant-subnet> accept` followed by `meta skuid <uid> ct state new reject`. When a guest runs on a spoke, packets leave `br-t<VNI>` into `g<VNI>-<spoke>` and get encapsulated into Geneve (`udp/6081` to the spoke underlay IP) while preserving `skb->sk` (`skuid`). The encapsulated Geneve packet hits `chain output` on `eth1` and matches `reject`, so zero Geneve frames leave `eth1` (`tcpdump -ni eth1 udp port 6081` captured `0` packets).
-- **Compliance with Rule #1:** The kit (`hubctl`) was **not** patched. Direct guest SSH ports (`460xx`) bypass `hub` `skuid` filtering and work normally across all spokes; the finding is documented here to be reported to the lecturer per course instructions.
+- **Controlled test on `hub` (same tenant `testing-tenant`, VNI `102`, subnet `10.102.20.0/24`):**
+  - `t-testing-tenant` → `cirros1` (`10.102.20.10`, hosted on `hub`): **succeeded**
+  - `t-testing-tenant` → `cirros2` (`10.102.20.11`, hosted on `hv201`): **timed out**
+  - `root` → `cirros2` (`10.102.20.11`, hosted on `hv201`): **succeeded**
+- **Cause observed in `hub` (`table inet lab_fw`, `chain output`, hard-coded in `hubctl`):**
+  `hubctl` restricts each `t-<tenant>` account using `meta skuid <uid> ct state new ip daddr <tenant-subnet> accept` followed by `meta skuid <uid> ct state new reject`, with no `cluster.conf` toggle. When a guest runs on a spoke, packets leave `br-t<VNI>` into `g<VNI>-<spoke>` and get encapsulated by the kernel Geneve driver (`udp/6081` to the spoke underlay IP) while preserving `skb->sk` (`skuid`). That outer Geneve packet hits `chain output` on `eth1`, does not match the tenant subnet or port `53`, and gets rejected before leaving `eth1` (`tcpdump -ni eth1 udp port 6081` captured `0` packets).
+- **Compliance with Rule #1:** The kit (`hubctl`) was **not** patched. Per project rules, this finding (exact commands, outputs, and `logs/`) is documented to be reported to the lecturer. Direct guest SSH ports (`460xx`) do not traverse `hub` `output` with a tenant `skuid` and work normally across all spokes.

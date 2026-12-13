@@ -64,15 +64,19 @@ outside -> :46000 BLOCKED_BY_EDGE_ALLOW
 outside -> :47000 BLOCKED_BY_EDGE_ALLOW
 ```
 
-### 5. Kit Bug Evidence (Jump Host `45222` to Spoke Guest `10.103.20.10`)
+### 5. Kit Bug Evidence (Jump Host `45222`: Local `hub` Guest vs Spoke Guest)
 ```text
-# On <hub> (root vs t-netverify skuid 107):
-root# nc -zv -w 3 10.103.20.10 22
-Connection to 10.103.20.10 22 port [tcp/ssh] succeeded!
+# Controlled A/B test on <hub> (Linux 6.18.67-0-virt, same tenant testing-tenant 10.102.20.0/24):
+root# su -s /bin/sh t-testing-tenant -c "nc -zv -w 2 10.102.20.10 22"   # cirros1 on hub
+Connection to 10.102.20.10 22 port [tcp/ssh] succeeded!
 
-root# su -s /bin/sh t-netverify -c "nc -zv -w 2 10.103.20.10 22"
-nc: connect to 10.103.20.10 port 22 (tcp) timed out: Operation in progress
+root# nc -zv -w 2 10.102.20.11 22                                        # cirros2 on hv201
+Connection to 10.102.20.11 22 port [tcp/ssh] succeeded!
 
-# tcpdump -ni br-t103 shows SYN leaving br-t103, while tcpdump -ni eth1 udp port 6081 captures 0 packets
-# because the Geneve-encapsulated packet retains skb->sk (skuid 107) and hits `meta skuid 107 ct state new reject` in table inet lab_fw output.
+root# su -s /bin/sh t-testing-tenant -c "nc -zv -w 2 10.102.20.11 22"   # cirros2 on hv201
+nc: connect to 10.102.20.11 port 22 (tcp) timed out: Operation in progress
+
+# On br-t103 (nv-vm1 on hv202), tcpdump -ni br-t103 shows SYN leaving br-t103, while
+# tcpdump -ni eth1 udp port 6081 captures 0 packets because the Geneve-encapsulated packet
+# retains skb->sk (tenant skuid) and hits `meta skuid <uid> ct state new reject` in lab_fw output.
 ```
