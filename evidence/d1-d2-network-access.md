@@ -1,0 +1,78 @@
+# Evidence: Network and Access Verification (D1 / D2)
+
+**Date:** 2026-12-13  
+**Role:** Network and Access (`nas`)  
+**Characteristic:** Broad Network Access (IaaS & CaaS)  
+**Test origin:** `<campus-pc>` (outside the `br-under` cluster, inside `<campus-subnet>`) and `<outside-vpn-client>` (outside `<campus-subnet>`).  
+*(Real campus/external IP addresses are masked per project rules.)*
+
+## Summary Matrix
+
+| Check | Origin | Result | Details |
+| :--- | :--- | :--- | :--- |
+| Cloud API `/docs` (`:36100`) | `<campus-pc>` | **PASS** | `HTTP 200` |
+| Web Portal (`:8080`) | `<campus-pc>` | **PASS** | `HTTP 200`, configured with `--public-api http://<lab-pc>:36100` |
+| Container Service `/health` (`:8091`) | `<campus-pc>` | **PASS** | `{"ok": true}` |
+| Underlay 1600-byte MTU (`/carrier/underlay`) | `<lab-pc>` | **PASS** | `mtu-check: 1600-byte frames reach 10.20.0.2: ok` |
+| Guest SSH port (`46002`, key auth) | `<campus-pc>` | **PASS** | Reached `nv-vm1` (`10.103.20.10`, hosted on `hv202`); internet `1.1.1.1` reachable |
+| Guest SSH password rejection (`GUEST_SSH_PASSWORD=no`) | `<campus-pc>` | **PASS** | `Permission denied (publickey,keyboard-interactive)` (`rc=255`) |
+| Cross-tenant isolation (guest → other tenant) | Inside `nv-vm1` | **PASS** | `ping 10.102.20.10` blocked by `hub` `lab_fw` |
+| Cross-tenant isolation (jump host `45222` → other tenant) | `<campus-pc>` | **PASS** | `channel 0: open failed: connect failed: Connection refused` |
+| Web Console (`POST /tenant/vms/nv-vm1/console`) | `<campus-pc>` | **PASS** | `http://<lab-pc>:36100/console/<id>/` returned `HTTP 200`; direct `ttyd` `:45300` responded (`401` requiring `direct_login`) |
+| Container `nginx:alpine` campus port (`47000`) | `<campus-pc>` | **PASS** | `http://<lab-pc>:47000/` returned `HTTP 200 OK` |
+| `EDGE_ALLOW=<campus-subnet>` enforcement | `<outside-vpn-client>` | **PASS** | TCP connections to `:45022`, `:45222`, `:46000`, `:47000` timed out / dropped |
+| Jump host (`45222`) → guest on spoke (`hv202`) | `<campus-pc>` | **KIT BUG** | Timed out (`0` Geneve UDP/6081 packets left `hub` `eth1` due to `meta skuid` rule in `lab_fw` `output` chain; documented for lecturer without patching kit) |
+
+## Sanitized Command Outputs
+
+### 1. Edge Status While Test VM and Container Were Active
+```text
+campus NIC  eth0 (<lab-pc>)       allowed from <campus-subnet>
+hub ssh     ssh -p 45022 root@<lab-pc>
+jump host   ssh -J t-<tenant>@<lab-pc>:45222 <user>@<guest>
+consoles    <lab-pc>:45300-45399 -> 10.20.0.2 (hubctl consoles)
+guest ssh   nv-vm1         ssh -p 46002 <user>@<lab-pc>   -> 10.103.20.10:22
+guest ssh   ctr-netverif-1 ssh -p 46003 <user>@<lab-pc>   -> 10.103.20.11:22
+tenant port netverify      <lab-pc>:47000/tcp   -> 10.103.20.11:20000
+routes      10.100.20.0/24 10.101.20.0/24 10.102.20.0/24 10.103.20.0/24
+```
+
+### 2. Guest SSH, Internet & Cross-Tenant Isolation (from `<campus-pc>`)
+```text
+$ ssh -p 46002 alpine@<lab-pc> 'hostname && ping -c1 1.1.1.1 && ping -c1 10.102.20.10'
+hostname: nv-vm1
+internet_ping: OK
+cross_tenant_ping: BLOCKED
+
+$ ssh -p 46002 -o PreferredAuthentications=password -o PubkeyAuthentication=no alpine@<lab-pc> true
+alpine@<lab-pc>: Permission denied (publickey,keyboard-interactive).
+```
+
+### 3. Container Service (`nginx:alpine` on Campus Port `47000`)
+```text
+$ curl -s -i http://<lab-pc>:47000/ | head -n 6
+HTTP/1.1 200 OK
+Server: nginx/1.31.11
+Content-Type: text/html
+```
+
+### 4. `EDGE_ALLOW` Enforcement (Outside `<campus-subnet>`)
+```text
+outside -> :45022 BLOCKED_BY_EDGE_ALLOW
+outside -> :45222 BLOCKED_BY_EDGE_ALLOW
+outside -> :46000 BLOCKED_BY_EDGE_ALLOW
+outside -> :47000 BLOCKED_BY_EDGE_ALLOW
+```
+
+### 5. Kit Bug Evidence (Jump Host `45222` to Spoke Guest `10.103.20.10`)
+```text
+# On <hub> (root vs t-netverify skuid 107):
+root# nc -zv -w 3 10.103.20.10 22
+Connection to 10.103.20.10 22 port [tcp/ssh] succeeded!
+
+root# su -s /bin/sh t-netverify -c "nc -zv -w 2 10.103.20.10 22"
+nc: connect to 10.103.20.10 port 22 (tcp) timed out: Operation in progress
+
+# tcpdump -ni br-t103 shows SYN leaving br-t103, while tcpdump -ni eth1 udp port 6081 captures 0 packets
+# because the Geneve-encapsulated packet retains skb->sk (skuid 107) and hits `meta skuid 107 ct state new reject` in table inet lab_fw output.
+```
