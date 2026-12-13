@@ -13,7 +13,7 @@
 | Cloud API `/docs` (`:36100`) | `<campus-pc>` | **PASS** | `HTTP 200` |
 | Web Portal (`:8080`) | `<campus-pc>` | **PASS** | `HTTP 200`, configured with `--public-api http://<lab-pc>:36100` |
 | Container Service `/health` (`:8091`) | `<campus-pc>` | **PASS** | `{"ok": true}` |
-| Underlay 1600-byte MTU (`/carrier/underlay`) | `<lab-pc>` | **PASS** | `mtu-check: 1600-byte frames reach 10.20.0.2: ok` |
+| Underlay 1600-byte MTU (`/carrier/underlay`) | `<lab-pc>` | **PASS** | `10/10` nodes `Ready` (`hub`, `hv101`, `hv201..202`, `hv301..302`, `hv401..402`, `hv501..502`); `mtu-check: 1600-byte frames reach 10.20.0.2: ok` |
 | Guest SSH port (`46002`, key auth) | `<campus-pc>` | **PASS** | Reached `nv-vm1` (`10.103.20.10`, hosted on `hv202`); internet `1.1.1.1` reachable |
 | Guest SSH password rejection (`GUEST_SSH_PASSWORD=no`) | `<campus-pc>` | **PASS** | `Permission denied (publickey,keyboard-interactive)` (`rc=255`) |
 | Cross-tenant isolation (guest → other tenant) | Inside `nv-vm1` | **PASS** | `ping 10.102.20.10` blocked by `hub` `lab_fw` |
@@ -79,4 +79,19 @@ nc: connect to 10.102.20.11 port 22 (tcp) timed out: Operation in progress
 # On br-t103 (nv-vm1 on hv202), tcpdump -ni br-t103 shows SYN leaving br-t103, while
 # tcpdump -ni eth1 udp port 6081 captures 0 packets because the Geneve-encapsulated packet
 # retains skb->sk (tenant skuid) and hits `meta skuid <uid> ct state new reject` in lab_fw output.
+```
+
+### 6. Full Cluster Underlay & Nodes Ready (10/10 Nodes)
+```text
+NAME     IP             MAC               STATUS    GUESTS RAM FREE/TOTAL
+hub      10.20.0.2      52:54:00:20:00:02 Ready     1      1209/1977 MB
+hv101    10.20.1.101    52:54:00:21:01:01 Ready     0      3414/3926 MB
+hv201    10.20.2.101    52:54:00:21:02:01 Ready     1      1209/1977 MB
+hv202    10.20.2.102    52:54:00:21:02:02 Ready     0      1465/1977 MB
+hv301    10.20.3.101    52:54:00:21:03:01 Ready     0      1465/1977 MB
+hv302    10.20.3.102    52:54:00:21:03:02 Ready     0      1465/1977 MB
+hv401    10.20.4.101    52:54:00:21:04:01 Ready     0      1465/1977 MB
+hv402    10.20.4.102    52:54:00:21:04:02 Ready     0      1465/1977 MB
+hv501    10.20.5.101    52:54:00:21:05:01 Ready     0      1465/1977 MB
+hv502    10.20.5.102    52:54:00:21:05:02 Ready     0      1465/1977 MB
 ```

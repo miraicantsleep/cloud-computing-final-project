@@ -24,6 +24,7 @@ VM_NAME="nv-vm-${SUFFIX}"
 CTR_NAME="nv-web-${SUFFIX}"
 KEY_FILE="$(mktemp -u /tmp/vdc_verify_key_XXXXXX)"
 TOKEN=""
+HOSTS_BEFORE=""
 
 cleanup() {
     set +e
@@ -39,6 +40,20 @@ cleanup() {
                 sleep 2
             done
         fi
+        HOSTS_NOW=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$CTR/hosts" 2>/dev/null \
+            | python3 -c 'import sys,json; print(" ".join(h["name"] for h in json.load(sys.stdin) if not h.get("containers") and not h.get("stacks")))' 2>/dev/null || true)
+        for H in $HOSTS_NOW; do
+            case " $HOSTS_BEFORE " in *" $H "*) continue ;; esac
+            J=$(curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" "$CTR/hosts/$H" \
+                | python3 -c 'import sys,json; print(json.load(sys.stdin)["job"])' 2>/dev/null || true)
+            for _ in $(seq 1 40); do
+                [ -z "$J" ] && break
+                ST=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$CTR/jobs/$J" \
+                    | python3 -c 'import sys,json; print(json.load(sys.stdin)["state"])' 2>/dev/null || true)
+                [ "$ST" = "finished" ] || [ "$ST" = "failed" ] && break
+                sleep 2
+            done
+        done
         if curl -fsS -H "Authorization: Bearer $TOKEN" "$API/tenant/vms/$VM_NAME" >/dev/null 2>&1; then
             J=$(curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" "$API/tenant/vms/$VM_NAME" \
                 | python3 -c 'import sys,json; print(json.load(sys.stdin)["job"])' 2>/dev/null || true)
@@ -86,6 +101,8 @@ echo "   OK: /docs, portal, and vdc-containers reachable"
 echo "2. Authenticating tenant user..."
 TOKEN=$(curl -fsS -d "username=$VDC_USER&password=$VDC_PASS" "$API/auth/token" \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+HOSTS_BEFORE=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$CTR/hosts" \
+    | python3 -c 'import sys,json; print(" ".join(h["name"] for h in json.load(sys.stdin)))')
 
 echo "3. Registering temporary SSH key and creating Alpine VM $VM_NAME..."
 ssh-keygen -q -t ed25519 -N "" -C "verify-${SUFFIX}" -f "$KEY_FILE"
