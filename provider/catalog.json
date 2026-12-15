@@ -1,0 +1,69 @@
+{
+  "flavors_file": "pricing.json",
+  "images": [
+    {
+      "name": "cirros",
+      "type": "cirros",
+      "min_mem_mb": 192,
+      "disk": "1G",
+      "user": "cirros",
+      "purpose": "Lightweight VM & connectivity testing (fits tiny+)"
+    },
+    {
+      "name": "alpine",
+      "type": "cloud-init",
+      "min_mem_mb": 512,
+      "disk": "10G",
+      "user": "alpine",
+      "purpose": "General-purpose Linux VMs (fits small+) and plain CaaS container hosts"
+    }
+  ],
+  "quota_tiers": {
+    "standard": {
+      "max_vms": 4,
+      "max_vcpus": 4,
+      "max_mem_mb": 2048,
+      "max_disk_gb": 40,
+      "max_tunnels": 2,
+      "max_ips": 2,
+      "max_ports": 5,
+      "max_floating_ips": 1
+    },
+    "pipeline": {
+      "max_vms": 4,
+      "max_vcpus": 6,
+      "max_mem_mb": 4096,
+      "max_disk_gb": 50,
+      "max_tunnels": 2,
+      "max_ips": 2,
+      "max_ports": 5,
+      "max_floating_ips": 1
+    },
+    "dev": {
+      "max_vms": 6,
+      "max_vcpus": 10,
+      "max_mem_mb": 8192,
+      "max_disk_gb": 100,
+      "max_tunnels": 2,
+      "max_ips": 4,
+      "max_ports": 10,
+      "max_floating_ips": 2
+    }
+  },
+  "container_service": {
+    "host_image": "alpine",
+    "host_flavor": "container-host",
+    "max_hosts": 4,
+    "reserve_mb": 256,
+    "host_ports": "20000-20999",
+    "port": 8091,
+    "default_container_cpus": 0.5,
+    "default_container_mem_mb": 256
+  },
+  "portal": {
+    "port": 8080,
+    "required_addons": [
+      "containers"
+    ]
+  }
+}
