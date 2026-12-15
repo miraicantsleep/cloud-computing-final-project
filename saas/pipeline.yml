@@ -1,0 +1,97 @@
+# Application CI/CD pipeline for CloudNotes SaaS (self-hosted runner on <campus-pc>).
+# Repository Settings > Secrets and variables > Actions:
+#   secrets:   VDC_USER, VDC_PASS, GITHUB_TOKEN
+#   variables: VDC_API (e.g. http://<lab-pc>:36100)
+
+name: saas-pipeline
+
+on:
+  pull_request:
+    paths:
+      - "saas/**"
+      - ".github/workflows/saas.yml"
+  push:
+    branches: [main]
+    paths:
+      - "saas/**"
+      - ".github/workflows/saas.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: saas-pipeline
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/cloudnotes-saas
+  VDC_API: ${{ vars.VDC_API }}
+  VDC_USER: ${{ secrets.VDC_USER }}
+  VDC_PASS: ${{ secrets.VDC_PASS }}
+
+jobs:
+  test:
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint SaaS code
+        run: python3 saas/lint.py
+      - name: Run SaaS unit and isolation tests
+        run: python3 -m unittest discover -s saas -p "test_*.py" -v
+
+  build_and_push:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: [self-hosted, vdc]
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push SaaS image
+        id: meta
+        run: |
+          TAG="${IMAGE_REPO}:${GITHUB_SHA}"
+          SHORT="${GITHUB_SHA::7}"
+          docker build --build-arg "APP_VERSION=${SHORT}" -t "$TAG" -t "${IMAGE_REPO}:latest" saas
+          docker push "$TAG"
+          docker push "${IMAGE_REPO}:latest"
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  deploy_staging:
+    if: github.event_name != 'pull_request'
+    needs: build_and_push
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to staging and run multi-tenant smoke test
+        run: |
+          python3 saas/deploy.py deploy saasstaging "${{ needs.build_and_push.outputs.image_tag }}" \
+            --replicas 1 --port 80 --recreate-on-exists --smoke --e2e-isolation
+
+  deploy_production:
+    if: github.event_name != 'pull_request'
+    needs: [build_and_push, deploy_staging]
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to production with automatic rollback on failure
+        run: |
+          STATE_FILE="/tmp/cloudnotes-last-good-image"
+          NEW_IMAGE="${{ needs.build_and_push.outputs.image_tag }}"
+          PREV_IMAGE=""
+          if [ -f "$STATE_FILE" ]; then
+            PREV_IMAGE="$(cat "$STATE_FILE")"
+          fi
+          if python3 saas/deploy.py deploy saas "$NEW_IMAGE" --replicas 2 --port 80 --recreate-on-exists --smoke; then
+            echo "$NEW_IMAGE" > "$STATE_FILE"
+          else
+            if [ -n "$PREV_IMAGE" ] && [ "$PREV_IMAGE" != "$NEW_IMAGE" ]; then
+              echo "Production smoke test failed; rolling back to $PREV_IMAGE"
+              python3 saas/deploy.py rollback saas "$PREV_IMAGE" --replicas 2 --port 80
+            fi
+            exit 1
+          fi
