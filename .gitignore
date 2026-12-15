@@ -10,3 +10,6 @@ admin-password
 
 __pycache__/
 .venv/
+paas/iac/hosts.yml
+paas/iac/.vdc-state.json
+.vdc_known_hosts
