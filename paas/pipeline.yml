@@ -1,0 +1,129 @@
+# Infrastructure CI/CD pipeline for the PaaS (declarative only; self-hosted runner on <campus-pc>).
+#
+#   pull_request -> unit tests, ansible syntax check, vdc.py plan, ansible --check --diff (posted to PR & summary)
+#   push to main -> unit tests, vdc.py apply, ansible-playbook site.yml, idempotence check (changed=0)
+#
+# Repository Settings > Secrets and variables > Actions:
+#   secrets:   VDC_USER, VDC_PASS, PAAS_TOKEN, VDC_SSH_KEY (private key matching ~/.ssh/id_ed25519.pub)
+#   variables: VDC_API (e.g. http://<lab-pc>:36100), IAC_LAB (path to cloud2023/iac-lab on runner)
+
+name: paas-infra-pipeline
+
+on:
+  pull_request:
+    paths:
+      - "paas/**"
+      - ".github/workflows/infra.yml"
+  push:
+    branches: [main]
+    paths:
+      - "paas/**"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: paas-infra
+  cancel-in-progress: false
+
+env:
+  VDC_API: ${{ vars.VDC_API }}
+  VDC_USER: ${{ secrets.VDC_USER }}
+  VDC_PASS: ${{ secrets.VDC_PASS }}
+  PAAS_TOKEN: ${{ secrets.PAAS_TOKEN }}
+  IAC_LAB: ${{ vars.IAC_LAB || '/opt/cloud2023/iac-lab' }}
+  ANSIBLE_FORCE_COLOR: "1"
+
+jobs:
+  check:
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run PaaS unit tests
+        run: python3 -m unittest discover -s paas -p "test_*.py" -v
+      - name: Ansible playbook syntax check
+        run: ansible-playbook --syntax-check paas/iac/site.yml
+
+  plan:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: check
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tenant SSH key
+        env:
+          VDC_SSH_KEY: ${{ secrets.VDC_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VDC_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub
+      - name: vdc.py plan (read-only)
+        run: python3 "$IAC_LAB/vdc.py" plan -f paas/iac/tenant.yaml | tee "$RUNNER_TEMP/vdc-plan.txt"
+      - name: Generate inventory and run Ansible --check --diff (if paasctrl exists)
+        run: |
+          rm -f .vdc_known_hosts paas/iac/.vdc_known_hosts
+          python3 "$IAC_LAB/inventory.py" paas/iac/hosts.yml
+          if grep -q 'paasctrl:' paas/iac/hosts.yml; then
+            ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml --check --diff | tee "$RUNNER_TEMP/ansible-plan.txt"
+          else
+            echo "paasctrl not yet created; will be provisioned on merge." | tee "$RUNNER_TEMP/ansible-plan.txt"
+          fi
+      - name: Publish sanitized plan to job summary and pull request
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 paas/iac/post_plan.py \
+            --vdc-plan "$RUNNER_TEMP/vdc-plan.txt" \
+            --ansible-plan "$RUNNER_TEMP/ansible-plan.txt"
+
+  apply:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tenant SSH key
+        env:
+          VDC_SSH_KEY: ${{ secrets.VDC_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VDC_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub
+      - name: Apply tenant.yaml (vdc.py apply)
+        run: python3 "$IAC_LAB/vdc.py" apply -f paas/iac/tenant.yaml -y
+      - name: Generate Ansible inventory
+        run: |
+          rm -f .vdc_known_hosts paas/iac/.vdc_known_hosts
+          python3 "$IAC_LAB/inventory.py" paas/iac/hosts.yml
+      - name: Apply Ansible playbook
+        run: ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml | tee "$RUNNER_TEMP/apply.txt"
+      - name: Idempotence check (vdc.py plan must show no changes)
+        run: |
+          python3 "$IAC_LAB/vdc.py" plan -f paas/iac/tenant.yaml | tee "$RUNNER_TEMP/plan-check.txt"
+          if grep -Eq '^[[:space:]]*[+~>!-]' "$RUNNER_TEMP/plan-check.txt"; then
+            echo "::error::vdc.py plan still shows pending changes after apply"
+            exit 1
+          fi
+      - name: Idempotence check (second Ansible run must report changed=0)
+        run: |
+          ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml | tee "$RUNNER_TEMP/idempotence.txt"
+          if grep -Eq 'changed=[1-9]' "$RUNNER_TEMP/idempotence.txt"; then
+            echo "::error::second Ansible run was not idempotent (changed > 0)"
+            exit 1
+          fi
+      - name: Publish apply & idempotence summary
+        if: always()
+        run: |
+          {
+            echo "## PaaS Infrastructure Apply & Idempotence"
+            echo '```text'
+            tail -n 15 "$RUNNER_TEMP/idempotence.txt" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,10 @@
+# Declarative PaaS control VM for vdc.py (cloud2023/iac-lab/vdc.py).
+#
+#   python3 <kit>/iac-lab/vdc.py plan  -f paas/iac/tenant.yaml
+#   python3 <kit>/iac-lab/vdc.py apply -f paas/iac/tenant.yaml -y
+#
+# Running apply a second time changes nothing (idempotent).
+keys:
+  - ~/.ssh/id_ed25519.pub
+vms:
+  - {name: paasctrl, flavor: small, image: alpine}

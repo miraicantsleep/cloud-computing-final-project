@@ -1,0 +1,154 @@
+# Declarative Ansible playbook to configure the PaaS control VM (paasctrl) on Alpine.
+#
+#   ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml
+#
+# Run it a second time: reports changed=0 (idempotent).
+# Required environment variables on the Ansible controller:
+#   VDC_API, VDC_USER, VDC_PASS, PAAS_TOKEN (optional: VDC_CONTAINERS, PAAS_PORT)
+
+- name: Configure PaaS control VM
+  hosts: "{{ paas_host | default('paasctrl') }}"
+  become: true
+  gather_facts: false
+  vars:
+    paas_dir: /opt/vdc-paas
+    paas_port: "{{ lookup('env', 'PAAS_PORT') | default('8095', true) }}"
+    vdc_api: "{{ lookup('env', 'VDC_API') }}"
+    vdc_containers: "{{ lookup('env', 'VDC_CONTAINERS') | default('', true) }}"
+    vdc_user: "{{ lookup('env', 'VDC_USER') }}"
+    vdc_pass: "{{ lookup('env', 'VDC_PASS') }}"
+    paas_token: "{{ lookup('env', 'PAAS_TOKEN') }}"
+    repo_root: "{{ playbook_dir }}/../.."
+
+  pre_tasks:
+    - name: Verify required credentials are present in controller environment
+      ansible.builtin.assert:
+        that:
+          - vdc_api | length > 0
+          - vdc_user | length > 0
+          - vdc_pass | length > 0
+        fail_msg: "Set VDC_API, VDC_USER, and VDC_PASS in the environment before running site.yml"
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Wait for paasctrl SSH to become reachable after cloud-init
+      ansible.builtin.wait_for_connection:
+        connect_timeout: 5
+        sleep: 3
+        timeout: 180
+
+  tasks:
+    - name: Ensure python3 is installed
+      community.general.apk:
+        name: python3
+        state: present
+
+    - name: Create PaaS directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ paas_dir }}"
+        - "{{ paas_dir }}/paas"
+        - "{{ paas_dir }}/provider"
+
+    - name: Copy PaaS Python modules
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/paas/{{ item }}"
+        dest: "{{ paas_dir }}/paas/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - paas.py
+        - router.py
+        - server.py
+        - autoscaler.py
+        - plot_scaling.py
+        - demo_app.py
+      notify: restart vdc-paas
+
+    - name: Copy cloud API client
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/provider/vdc_client.py"
+        dest: "{{ paas_dir }}/provider/vdc_client.py"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart vdc-paas
+
+    - name: Write PaaS environment file
+      ansible.builtin.copy:
+        dest: /etc/vdc-paas.env
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          VDC_API={{ vdc_api | quote }}
+          {% if vdc_containers %}VDC_CONTAINERS={{ vdc_containers | quote }}
+          {% endif %}VDC_USER={{ vdc_user | quote }}
+          VDC_PASS={{ vdc_pass | quote }}
+          PAAS_TOKEN={{ paas_token | quote }}
+          PAAS_PORT={{ paas_port | quote }}
+      no_log: true
+      notify: restart vdc-paas
+
+    - name: Install OpenRC service script for vdc-paas
+      ansible.builtin.copy:
+        dest: /etc/init.d/vdc-paas
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/sbin/openrc-run
+          name="vdc-paas"
+          description="VDC PaaS HTTP API server"
+          command="/usr/bin/python3"
+          command_args="{{ paas_dir }}/paas/server.py --bind 0.0.0.0 --port {{ paas_port }}"
+          command_background="yes"
+          pidfile="/run/${RC_SVCNAME}.pid"
+          output_log="/var/log/vdc-paas.log"
+          error_log="/var/log/vdc-paas.log"
+
+          depend() {
+            need net
+          }
+
+          start_pre() {
+            if [ -f /etc/vdc-paas.env ]; then
+              set -a
+              . /etc/vdc-paas.env
+              set +a
+            fi
+          }
+      notify: restart vdc-paas
+
+    - name: Enable and start vdc-paas service
+      ansible.builtin.service:
+        name: vdc-paas
+        state: started
+        enabled: true
+
+    - name: Ensure campus port is booked for PaaS API
+      ansible.builtin.command:
+        argv: "{{ ['python3', playbook_dir + '/ensure_port.py', '--target', inventory_hostname, '--port', paas_port | string] + (['--check'] if ansible_check_mode else []) }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: port_booking
+      changed_when: (port_booking.stdout | from_json).changed
+      failed_when: port_booking.rc != 0
+
+    - name: Show PaaS API campus address
+      ansible.builtin.debug:
+        msg: "PaaS API campus address: http://{{ (port_booking.stdout | from_json).connect | default('<pending>') }}"
+
+  handlers:
+    - name: restart vdc-paas
+      ansible.builtin.service:
+        name: vdc-paas
+        state: restarted

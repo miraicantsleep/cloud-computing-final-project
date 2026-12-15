@@ -1,4 +1,4 @@
-"""Minimal PaaS on the vdc container service.
+"""PaaS CLI and core engine on top of the vdc container service.
 
 An app is N replica containers <app>-1 .. <app>-N plus one nginx container <app>-router, the
 app's public entry. The router logs one line per request to stdout:
@@ -8,23 +8,31 @@ app's public entry. The router logs one line per request to stdout:
 where customer is the upstream's X-Customer response header, or "-" when it sends none.
 The meter (provider/meter/app_usage.py) counts these lines; keep the names and the line as they are.
 
-    python3 paas.py deploy APP IMAGE [--replicas N] [--port P] [--mem-mb MB]
+    python3 paas.py deploy APP IMAGE [--replicas N] [--port P] [--mem-mb MB] [--env KEY=VALUE ...]
     python3 paas.py deploy APP --demo [--replicas N] [--port P] [--mem-mb MB]
     python3 paas.py scale APP N [--scale-down-hosts]
+    python3 paas.py logs APP [--tail N] [--replica N | --router]
+    python3 paas.py env APP [KEY=VALUE ...] [--unset KEY ...]
     python3 paas.py heal APP
     python3 paas.py list
     python3 paas.py delete APP
 
-scale updates the running router in place via NGINX reload so its campus port and logs stay intact.
+deploy on an existing app performs a rolling update (replaces replicas one at a time while keeping
+the router up). scale and env reload the router in place so its campus port and logs stay intact.
 
-Environment: VDC_API, VDC_USER, VDC_PASS (see provider/vdc_client.py).
+Two modes:
+  1. Thin-client mode (PAAS_URL set, optional PAAS_TOKEN): talks to paas/server.py over HTTP.
+  2. Direct mode (VDC_API, VDC_USER, VDC_PASS): talks to the container service directly.
 """
 import argparse
+import json
 import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -170,15 +178,149 @@ def check_replicas(replicas):
         raise AppError("replicas must be at least 1: use delete to remove the app")
 
 
+ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def parse_env_pairs(pairs):
+    out = {}
+    for item in pairs or []:
+        if "=" not in item:
+            raise AppError(f"invalid env entry {item!r}: expected KEY=VALUE")
+        key, val = item.split("=", 1)
+        if not ENV_KEY.match(key):
+            raise AppError(f"invalid env key {key!r}: letters, digits and underscores only")
+        out[key] = val
+    return out
+
+
+def _rolling_replace(vdc, app, target_numbers, image, command, port, env, mem_mb):
+    """Replace existing replicas one at a time while keeping the router up."""
+    parts = app_containers(vdc, app)
+    current = parts["replicas"]
+    active = set(current.keys())
+
+    added = [n for n in target_numbers if n not in active]
+    if added:
+        create_all(vdc, [
+            replica_spec(app, n, image, command, port, env=env, mem_mb=mem_mb)
+            for n in added
+        ])
+        active.update(added)
+        start_router(vdc, app, sorted(active))
+
+    to_replace = [n for n in target_numbers if n in current]
+    for n in to_replace:
+        others = sorted(k for k in active if k != n)
+        if others:
+            start_router(vdc, app, others)
+        delete_all(vdc, [replica_name(app, n)])
+        create_all(vdc, [replica_spec(app, n, image, command, port, env=env, mem_mb=mem_mb)])
+        start_router(vdc, app, sorted(active))
+
+    excess_nums = [n for n in sorted(active) if n not in target_numbers]
+    if excess_nums:
+        start_router(vdc, app, target_numbers)
+        delete_all(vdc, [replica_name(app, n) for n in excess_nums])
+
+    return campus_address(app_containers(vdc, app)["router"])
+
+
 def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None):
     check_app_name(app)
     check_replicas(replicas)
     parts = app_containers(vdc, app)
-    if parts["router"] or parts["replicas"]:
-        raise AppError(f"app {app} exists: use scale, or delete it first")
     numbers = list(range(1, replicas + 1))
+    if parts["replicas"]:
+        template = parts["replicas"][min(parts["replicas"])]
+        merged_env = dict(template.get("env") or {})
+        if env:
+            merged_env.update(env)
+        use_mem = mem_mb or template.get("mem_mb") or REPLICA_MEM_MB
+        return _rolling_replace(
+            vdc,
+            app,
+            numbers,
+            image,
+            command,
+            port,
+            merged_env or None,
+            use_mem,
+        )
+    if parts["router"]:
+        delete_all(vdc, [router_name(app)])
     create_all(vdc, [replica_spec(app, n, image, command, port, env=env, mem_mb=mem_mb) for n in numbers])
     return start_router(vdc, app, numbers)
+
+
+def logs(vdc, app, tail=100, replica=None, router=False):
+    """Fetch container logs for an app's replicas or router. Returns {container_name: log_text}."""
+    check_app_name(app)
+    if tail < 1:
+        raise AppError("tail must be at least 1")
+    parts = app_containers(vdc, app)
+    if not parts["replicas"] and not parts["router"]:
+        raise AppError(f"no app {app}")
+
+    if router:
+        if not parts["router"]:
+            raise AppError(f"app {app} has no router")
+        targets = [router_name(app)]
+    elif replica is not None:
+        if replica not in parts["replicas"]:
+            raise AppError(f"app {app} has no replica {replica}")
+        targets = [replica_name(app, replica)]
+    else:
+        targets = [replica_name(app, n) for n in sorted(parts["replicas"])]
+
+    query = urllib.parse.urlencode({"tail": tail})
+    out = {}
+    for name in targets:
+        reply = vdc.containers("GET", f"/{urllib.parse.quote(name, safe='')}/logs?{query}")
+        out[name] = reply.get("logs", "")
+    return out
+
+
+def get_env(vdc, app):
+    """Return the current environment dictionary for an app."""
+    check_app_name(app)
+    parts = app_containers(vdc, app)
+    if not parts["replicas"]:
+        raise AppError(f"no app {app}")
+    template = parts["replicas"][min(parts["replicas"])]
+    return dict(template.get("env") or {})
+
+
+def set_env(vdc, app, updates=None, unset=None):
+    """Update/unset env vars on an app and roll replicas one by one. Returns (new_env, changed)."""
+    check_app_name(app)
+    parts = app_containers(vdc, app)
+    current = parts["replicas"]
+    if not current:
+        raise AppError(f"no app {app}")
+    template = current[min(current)]
+    old_env = dict(template.get("env") or {})
+    new_env = dict(old_env)
+    for k, v in (updates or {}).items():
+        if not ENV_KEY.match(k):
+            raise AppError(f"invalid env key {k!r}: letters, digits and underscores only")
+        new_env[k] = str(v)
+    for k in (unset or []):
+        new_env.pop(k, None)
+    if new_env == old_env:
+        return new_env, False
+
+    numbers = sorted(current.keys())
+    _rolling_replace(
+        vdc,
+        app,
+        numbers,
+        template["image"],
+        template.get("command"),
+        template["ports"][0]["port"],
+        new_env or None,
+        template.get("mem_mb") or REPLICA_MEM_MB,
+    )
+    return new_env, True
 
 
 def scale(vdc, app, replicas, scale_down_hosts=False):
@@ -325,25 +467,144 @@ def demo_command(port):
         return ["python3", "-c", f.read(), str(port)]
 
 
-def cmd_deploy(vdc, args):
+class RemotePaas:
+    """Thin HTTP client for paas/server.py (used when PAAS_URL is set)."""
+
+    def __init__(self, base_url, token=None, timeout=300):
+        self.base_url = base_url.rstrip("/")
+        self.token = token or ""
+        self.timeout = timeout
+
+    def request(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            with e:
+                raw = e.read().decode(errors="replace")
+            try:
+                detail = json.loads(raw).get("detail", raw)
+            except ValueError:
+                detail = raw or e.reason
+            raise AppError(f"PaaS API {e.code}: {detail}") from None
+
+
+def _print_logs(entries):
+    multiple = len(entries) > 1
+    for name, text in entries.items():
+        if multiple:
+            print(f"==> {name} <==")
+        if text:
+            print(text, end="" if text.endswith("\n") else "\n")
+
+
+def _print_env(app, env_dict, note=""):
+    if not env_dict:
+        print(f"{app}: (no env vars){note}")
+        return
+    for k in sorted(env_dict):
+        print(f"{k}={env_dict[k]}")
+    if note:
+        print(f"{app}:{note}")
+
+
+def cmd_deploy(backend, args):
     if args.demo == bool(args.image):
         raise AppError("give an IMAGE or --demo, not both")
+    env = parse_env_pairs(args.env) if args.env else None
+    if isinstance(backend, RemotePaas):
+        payload = {
+            "replicas": args.replicas,
+            "mem_mb": args.mem_mb,
+        }
+        if args.demo:
+            payload["demo"] = True
+            if args.port:
+                payload["port"] = args.port
+        else:
+            payload["image"] = args.image
+            payload["port"] = args.port or 80
+        if env:
+            payload["env"] = env
+        res = backend.request("POST", f"/apps/{urllib.parse.quote(args.app, safe='')}/deploy", payload)
+        print(f"{args.app}: {res['replicas']} replicas, campus address {res['address']}")
+        return
+
     if args.demo:
         port = args.port or DEMO_PORT
         image, command = DEMO_IMAGE, demo_command(port)
     else:
         image, command, port = args.image, None, args.port or 80
-    address = deploy(vdc, args.app, image, args.replicas, port, command, mem_mb=args.mem_mb)
+    address = deploy(backend, args.app, image, args.replicas, port, command, env=env, mem_mb=args.mem_mb)
     print(f"{args.app}: {args.replicas} replicas, campus address {address}")
 
 
-def cmd_scale(vdc, args):
-    changed = scale(vdc, args.app, args.replicas, scale_down_hosts=args.scale_down_hosts)
+def cmd_scale(backend, args):
+    if isinstance(backend, RemotePaas):
+        res = backend.request(
+            "POST",
+            f"/apps/{urllib.parse.quote(args.app, safe='')}/scale",
+            {"replicas": args.replicas, "scale_down_hosts": args.scale_down_hosts},
+        )
+        changed = res.get("changed", True)
+    else:
+        changed = scale(backend, args.app, args.replicas, scale_down_hosts=args.scale_down_hosts)
     print(f"{args.app}: {args.replicas} replicas" + ("" if changed else " (unchanged)"))
 
 
-def cmd_heal(vdc, args):
-    res = heal(vdc, args.app)
+def cmd_logs(backend, args):
+    if args.router and args.replica is not None:
+        raise AppError("use --router or --replica, not both")
+    if isinstance(backend, RemotePaas):
+        params = {"tail": args.tail}
+        if args.router:
+            params["router"] = "1"
+        elif args.replica is not None:
+            params["replica"] = str(args.replica)
+        q = urllib.parse.urlencode(params)
+        res = backend.request("GET", f"/apps/{urllib.parse.quote(args.app, safe='')}/logs?{q}")
+        _print_logs(res.get("logs", {}))
+        return
+    entries = logs(backend, args.app, tail=args.tail, replica=args.replica, router=args.router)
+    _print_logs(entries)
+
+
+def cmd_env(backend, args):
+    updates = parse_env_pairs(args.pairs) if args.pairs else {}
+    unset = list(args.unset or [])
+    if not updates and not unset:
+        if isinstance(backend, RemotePaas):
+            res = backend.request("GET", f"/apps/{urllib.parse.quote(args.app, safe='')}/env")
+            _print_env(args.app, res.get("env", {}))
+        else:
+            _print_env(args.app, get_env(backend, args.app))
+        return
+
+    if isinstance(backend, RemotePaas):
+        res = backend.request(
+            "POST",
+            f"/apps/{urllib.parse.quote(args.app, safe='')}/env",
+            {"set": updates, "unset": unset},
+        )
+        new_env, changed = res.get("env", {}), res.get("changed", False)
+    else:
+        new_env, changed = set_env(backend, args.app, updates=updates, unset=unset)
+    _print_env(args.app, new_env, "" if changed else " (unchanged)")
+
+
+def cmd_heal(backend, args):
+    if isinstance(backend, RemotePaas):
+        res = backend.request("POST", f"/apps/{urllib.parse.quote(args.app, safe='')}/heal", {})
+    else:
+        res = heal(backend, args.app)
     if not res["repaired_replicas"] and not res["recreated_router"]:
         print(f"{args.app}: healthy")
     else:
@@ -353,21 +614,39 @@ def cmd_heal(vdc, args):
         )
 
 
-def cmd_list(vdc, args):
-    for app, parts in sorted(apps(vdc).items()):
+def cmd_list(backend, args):
+    if isinstance(backend, RemotePaas):
+        res = backend.request("GET", "/apps")
+        for item in res.get("apps", []):
+            print(
+                f"{item['app']}\treplicas={item['replicas']}\t"
+                f"router={item['router']}\taddress={item['address']}"
+            )
+        return
+    for app, parts in sorted(apps(backend).items()):
         router = parts["router"]
         state = router["status"] if router else "none"
         print(f"{app}\treplicas={len(parts['replicas'])}\trouter={state}\taddress={campus_address(router)}")
 
 
-def cmd_delete(vdc, args):
-    print(f"{args.app}: " + ("deleted" if remove(vdc, args.app) else "not found"))
+def cmd_delete(backend, args):
+    if isinstance(backend, RemotePaas):
+        res = backend.request("DELETE", f"/apps/{urllib.parse.quote(args.app, safe='')}")
+        deleted = res.get("deleted", False)
+    else:
+        deleted = remove(backend, args.app)
+    print(f"{args.app}: " + ("deleted" if deleted else "not found"))
 
 
 def parser():
     p = argparse.ArgumentParser(prog="paas", description=__doc__.split("\n")[0])
+    p.add_argument("--paas-url", default=os.environ.get("PAAS_URL"),
+                   help="PaaS API URL (env PAAS_URL); if unset, talks to VDC_API directly")
+    p.add_argument("--paas-token", default=os.environ.get("PAAS_TOKEN"),
+                   help="PaaS API bearer token (env PAAS_TOKEN)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    d = sub.add_parser("deploy", help="run an app: replicas and a router")
+
+    d = sub.add_parser("deploy", help="deploy or rolling-update an app")
     d.add_argument("app")
     d.add_argument("image", nargs="?", help="image of the replicas")
     d.add_argument("--demo", action="store_true", help=f"run the demo app ({DEMO_IMAGE}) instead of an image")
@@ -375,6 +654,8 @@ def parser():
     d.add_argument("--port", type=int, help=f"port the replicas listen on (default 80; {DEMO_PORT} with --demo)")
     d.add_argument("--mem-mb", type=int, default=REPLICA_MEM_MB,
                    help=f"memory per replica in MB (default {REPLICA_MEM_MB})")
+    d.add_argument("--env", action="append", metavar="KEY=VALUE",
+                   help="environment variable (may be repeated)")
     d.set_defaults(func=cmd_deploy)
 
     s = sub.add_parser("scale", help="change the number of replicas")
@@ -384,11 +665,24 @@ def parser():
                    help="delete empty container hosts after scaling down")
     s.set_defaults(func=cmd_scale)
 
+    lg = sub.add_parser("logs", help="show container logs for an app")
+    lg.add_argument("app")
+    lg.add_argument("--tail", type=int, default=100, help="lines per container (default 100)")
+    lg.add_argument("--replica", type=int, help="only show logs for replica N")
+    lg.add_argument("--router", action="store_true", help="only show logs for the NGINX router")
+    lg.set_defaults(func=cmd_logs)
+
+    ev = sub.add_parser("env", help="view or update environment variables (rolling update)")
+    ev.add_argument("app")
+    ev.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="KEY=VALUE pairs to set")
+    ev.add_argument("--unset", action="append", metavar="KEY", help="remove an environment variable")
+    ev.set_defaults(func=cmd_env)
+
     h = sub.add_parser("heal", help="replace lost replicas or router after a host failure")
     h.add_argument("app")
     h.set_defaults(func=cmd_heal)
 
-    sub.add_parser("list", help="the apps").set_defaults(func=cmd_list)
+    sub.add_parser("list", help="list deployed apps").set_defaults(func=cmd_list)
     r = sub.add_parser("delete", help="delete an app; fine if it is gone")
     r.add_argument("app")
     r.set_defaults(func=cmd_delete)
@@ -398,12 +692,16 @@ def parser():
 def main(argv=None, vdc=None):
     args = parser().parse_args(argv)
     try:
-        if vdc is None:
+        if vdc is not None:
+            backend = vdc
+        elif args.paas_url:
+            backend = RemotePaas(args.paas_url, token=args.paas_token)
+        else:
             try:
-                vdc = Vdc.from_env()
+                backend = Vdc.from_env()
             except KeyError as e:
-                raise AppError(f"set {e.args[0]} in the environment")
-        args.func(vdc, args)
+                raise AppError(f"set {e.args[0]} (or PAAS_URL) in the environment")
+        args.func(backend, args)
     except (AppError, ApiError, OSError) as e:
         print(f"paas: {e}", file=sys.stderr)
         return 1

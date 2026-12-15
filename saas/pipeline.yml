@@ -30,6 +30,8 @@ env:
   VDC_API: ${{ vars.VDC_API }}
   VDC_USER: ${{ secrets.VDC_USER }}
   VDC_PASS: ${{ secrets.VDC_PASS }}
+  PAAS_URL: ${{ vars.PAAS_URL }}
+  PAAS_TOKEN: ${{ secrets.PAAS_TOKEN }}
 
 jobs:
   test:
@@ -56,7 +58,10 @@ jobs:
         run: |
           TAG="${IMAGE_REPO}:${GITHUB_SHA}"
           SHORT="${GITHUB_SHA::7}"
-          docker build --build-arg "APP_VERSION=${SHORT}" -t "$TAG" -t "${IMAGE_REPO}:latest" saas
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --build-arg "APP_VERSION=${SHORT}" \
+            -t "$TAG" -t "${IMAGE_REPO}:latest" saas
           docker push "$TAG"
           docker push "${IMAGE_REPO}:latest"
           echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
