@@ -7,8 +7,9 @@
 #   VDC_API, VDC_USER, VDC_PASS, PAAS_TOKEN (optional: VDC_CONTAINERS, PAAS_PORT)
 
 - name: Configure PaaS control VM
-  hosts: paasctrl
+  hosts: "{{ paas_host | default('paasctrl') }}"
   become: true
+  gather_facts: false
   vars:
     paas_dir: /opt/vdc-paas
     paas_port: "{{ lookup('env', 'PAAS_PORT') | default('8095', true) }}"
@@ -19,7 +20,7 @@
     paas_token: "{{ lookup('env', 'PAAS_TOKEN') }}"
     repo_root: "{{ playbook_dir }}/../.."
 
-  tasks:
+  pre_tasks:
     - name: Verify required credentials are present in controller environment
       ansible.builtin.assert:
         that:
@@ -31,6 +32,13 @@
       delegate_to: localhost
       become: false
 
+    - name: Wait for paasctrl SSH to become reachable after cloud-init
+      ansible.builtin.wait_for_connection:
+        connect_timeout: 5
+        sleep: 3
+        timeout: 180
+
+  tasks:
     - name: Ensure python3 is installed
       community.general.apk:
         name: python3
@@ -80,12 +88,12 @@
         group: root
         mode: "0600"
         content: |
-          VDC_API={{ vdc_api }}
-          {% if vdc_containers %}VDC_CONTAINERS={{ vdc_containers }}
-          {% endif %}VDC_USER={{ vdc_user }}
-          VDC_PASS={{ vdc_pass }}
-          PAAS_TOKEN={{ paas_token }}
-          PAAS_PORT={{ paas_port }}
+          VDC_API={{ vdc_api | quote }}
+          {% if vdc_containers %}VDC_CONTAINERS={{ vdc_containers | quote }}
+          {% endif %}VDC_USER={{ vdc_user | quote }}
+          VDC_PASS={{ vdc_pass | quote }}
+          PAAS_TOKEN={{ paas_token | quote }}
+          PAAS_PORT={{ paas_port | quote }}
       no_log: true
       notify: restart vdc-paas
 

@@ -30,6 +30,7 @@ python3 "$IAC_LAB/vdc.py" apply -f "$HERE/tenant.yaml" -y
 
 echo "==> 2/3 Generating Ansible inventory from GET /tenant/access"
 python3 "$IAC_LAB/inventory.py" "$HERE/hosts.yml"
+rm -f .vdc_known_hosts "$HERE/.vdc_known_hosts"
 
 echo "==> 3/3 Configuring PaaS server and campus port (ansible-playbook)"
-ansible-playbook -i "$HERE/hosts.yml" "$HERE/site.yml"
+ansible-playbook -i "$HERE/hosts.yml" "$HERE/site.yml" -e "paas_host=${PAAS_HOST:-paasctrl}"

@@ -1,6 +1,6 @@
 # Infrastructure CI/CD pipeline for the PaaS (declarative only; self-hosted runner on <campus-pc>).
 #
-#   pull_request -> unit tests, ansible syntax check, vdc.py plan, ansible --check --diff (posted to summary)
+#   pull_request -> unit tests, ansible syntax check, vdc.py plan, ansible --check --diff (posted to PR & summary)
 #   push to main -> unit tests, vdc.py apply, ansible-playbook site.yml, idempotence check (changed=0)
 #
 # Repository Settings > Secrets and variables > Actions:
@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 concurrency:
   group: paas-infra
@@ -64,23 +65,22 @@ jobs:
         run: python3 "$IAC_LAB/vdc.py" plan -f paas/iac/tenant.yaml | tee "$RUNNER_TEMP/vdc-plan.txt"
       - name: Generate inventory and run Ansible --check --diff (if paasctrl exists)
         run: |
+          rm -f .vdc_known_hosts paas/iac/.vdc_known_hosts
           python3 "$IAC_LAB/inventory.py" paas/iac/hosts.yml
           if grep -q 'paasctrl:' paas/iac/hosts.yml; then
             ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml --check --diff | tee "$RUNNER_TEMP/ansible-plan.txt"
           else
             echo "paasctrl not yet created; will be provisioned on merge." | tee "$RUNNER_TEMP/ansible-plan.txt"
           fi
-      - name: Publish plan to job summary
+      - name: Publish sanitized plan to job summary and pull request
         if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          {
-            echo "## PaaS Infrastructure Plan"
-            echo '```text'
-            cat "$RUNNER_TEMP/vdc-plan.txt" 2>/dev/null || true
-            echo "---"
-            cat "$RUNNER_TEMP/ansible-plan.txt" 2>/dev/null || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 paas/iac/post_plan.py \
+            --vdc-plan "$RUNNER_TEMP/vdc-plan.txt" \
+            --ansible-plan "$RUNNER_TEMP/ansible-plan.txt"
 
   apply:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -99,7 +99,9 @@ jobs:
       - name: Apply tenant.yaml (vdc.py apply)
         run: python3 "$IAC_LAB/vdc.py" apply -f paas/iac/tenant.yaml -y
       - name: Generate Ansible inventory
-        run: python3 "$IAC_LAB/inventory.py" paas/iac/hosts.yml
+        run: |
+          rm -f .vdc_known_hosts paas/iac/.vdc_known_hosts
+          python3 "$IAC_LAB/inventory.py" paas/iac/hosts.yml
       - name: Apply Ansible playbook
         run: ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml | tee "$RUNNER_TEMP/apply.txt"
       - name: Idempotence check (vdc.py plan must show no changes)

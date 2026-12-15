@@ -111,16 +111,30 @@ curl -X POST "$PAAS_URL/apps/myapp/deploy" \
 
 ---
 
-## 4. Infrastructure CI/CD Pipeline
+## 4. Self-Hosted Runner & CI/CD Pipelines
 
-Workflow: [../.github/workflows/infra.yml](../.github/workflows/infra.yml) (mirrored in [pipeline.yml](pipeline.yml)).
+Both pipelines run on a self-hosted GitHub Actions runner (`[self-hosted, vdc]`) on `<campus-pc>` (outside the cluster, so pulling a spoke laptop never interrupts CI/CD).
 
-Required GitHub Actions configuration:
+### Runner Setup (`<campus-pc>`)
+```bash
+# Requires Docker, ansible-core, python3-yaml, python3-requests, curl, and cloud2023/iac-lab
+REPO_URL=https://github.com/<owner>/<repo> \
+RUNNER_TOKEN=<short-lived-token> \
+IAC_LAB_SRC=/path/to/cloud2023/iac-lab \
+  ./paas/runner/setup_runner.sh
+```
+
+### Repository Secrets & Variables
+Use a dedicated tenant account (`paas-ci` in tenant `paas`) for CI/CD so pipelines authenticate cleanly on every run:
 * **Secrets:** `VDC_USER`, `VDC_PASS`, `PAAS_TOKEN`, `VDC_SSH_KEY`
-* **Variables:** `VDC_API`, `IAC_LAB`
+* **Variables:** `VDC_API` (`http://<lab-pc>:36100`), `IAC_LAB` (`/opt/cloud2023/iac-lab`), `PAAS_URL` (`http://<lab-pc>:470xx`)
 
-Behavior:
-* **Pull Request:** runs unit tests, `ansible-playbook --syntax-check`, `vdc.py plan`, and `ansible-playbook site.yml --check --diff`.
-* **Push to `main`:** runs `vdc.py apply`, `ansible-playbook site.yml`, and verifies idempotence (`vdc.py plan` shows no pending changes and a second Ansible run reports `changed=0`).
+### Infrastructure Pipeline
+Workflow: [../.github/workflows/infra.yml](../.github/workflows/infra.yml) (mirrored in [pipeline.yml](pipeline.yml)).
+* **Pull Request:** runs unit tests, `ansible-playbook --syntax-check`, `vdc.py plan`, and `ansible-playbook site.yml --check --diff`, posting sanitized output directly to the PR comment and job summary (via `paas/iac/post_plan.py`).
+* **Push to `main` (or `workflow_dispatch`):** runs `vdc.py apply`, `ansible-playbook site.yml`, and enforces idempotence (`vdc.py plan` shows no pending changes and a second Ansible run reports `changed=0`).
+
+### Application Pipeline (SaaS)
+Workflow: [../.github/workflows/saas.yml](../.github/workflows/saas.yml) — runs lint/unit tests, builds and pushes `ghcr.io/<owner>/cloudnotes-saas:<sha>`, deploys to `saasstaging` with multi-tenant isolation smoke tests, and rolls out `saas` with automatic rollback on smoke failure.
 
 For auto-scaling and load testing, see [README-router-scaling.md](README-router-scaling.md).

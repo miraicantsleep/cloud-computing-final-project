@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "provider"))
 
 import ensure_port  # noqa: E402
 import paas  # noqa: E402
+import post_plan  # noqa: E402
 import server  # noqa: E402
 from test_router_scaling import FakeVdc  # noqa: E402
 
@@ -186,6 +187,15 @@ class PaaSCliAndServerTests(unittest.TestCase):
         second = ensure_port.ensure_port(vdc, "paasctrl", 8095, check=False)
         self.assertFalse(second["changed"])
         self.assertEqual(second["campus_port"], 47050)
+
+    def test_post_plan_masks_host_and_strips_ansi(self):
+        raw_vdc = "\x1b[32mno changes: the tenant matches the file\x1b[0m\n"
+        raw_ans = "PaaS API campus address: http://198.51.100.10:47000\n"
+        md = post_plan.format_markdown(raw_vdc, raw_ans, api_url="http://198.51.100.10:36100")
+        self.assertNotIn("\x1b[", md)
+        self.assertNotIn("198.51.100.10", md)
+        self.assertIn("http://<lab-pc>:47000", md)
+        self.assertIn("no changes: the tenant matches the file", md)
 
 
 if __name__ == "__main__":
