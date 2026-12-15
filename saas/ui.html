@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudNotes SaaS</title>
+  <style>
+    :root { --bg:#f5f7fb; --card:#fff; --ink:#172030; --muted:#5c667a; --line:#dce3ef; --pri:#1f6feb; --danger:#cf222e; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--ink); }
+    header { background: #0f172a; color: #fff; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    header h1 { margin: 0; font-size: 18px; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+    .badge { background: rgba(255,255,255,.14); padding: 4px 10px; border-radius: 999px; }
+    main { max-width: 860px; margin: 24px auto; padding: 0 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; box-shadow: 0 1px 3px rgba(15,23,42,.04); }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+    input, textarea { width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 7px; font: inherit; }
+    textarea { min-height: 84px; resize: vertical; }
+    button { margin-top: 12px; padding: 9px 14px; border: 0; border-radius: 7px; background: var(--pri); color: #fff; font-weight: 600; cursor: pointer; }
+    button.sec { background: #e2e8f0; color: var(--ink); }
+    button.del { background: var(--danger); }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .note { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
+    .note small { color: var(--muted); }
+    .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 14px; font-size: 14px; display: none; }
+    .msg.err { display: block; background: #ffebe9; color: #82071e; border: 1px solid #ffcecb; }
+    .msg.ok { display: block; background: #dafbe1; color: #116329; border: 1px solid #aceebb; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CloudNotes — Multi-Tenant SaaS</h1>
+    <div class="badges">
+      <span class="badge">Version: <strong id="ver">__APP_VERSION__</strong></span>
+      <span class="badge">Replica: <strong id="rep">__REPLICA__</strong></span>
+      <span class="badge hidden" id="cust-badge">Customer: <strong id="cust-name"></strong></span>
+    </div>
+  </header>
+  <main>
+    <div id="msg" class="msg"></div>
+
+    <section id="auth-view" class="grid">
+      <div class="card">
+        <h2>Customer Sign In</h2>
+        <label>Customer Workspace (lowercase, e.g. acme)</label>
+        <input id="in-cust" autocomplete="username" placeholder="acme">
+        <label>Password</label>
+        <input id="in-pass" type="password" autocomplete="current-password" placeholder="••••••">
+        <button onclick="doAuth('login')">Sign In</button>
+      </div>
+      <div class="card">
+        <h2>New Customer Sign Up</h2>
+        <label>Customer Workspace (2–32 chars: a-z, 0-9, ., _, -)</label>
+        <input id="up-cust" placeholder="beta">
+        <label>Password (min 6 chars)</label>
+        <input id="up-pass" type="password" placeholder="••••••">
+        <button onclick="doAuth('signup')">Create Workspace</button>
+      </div>
+    </section>
+
+    <section id="app-view" class="hidden">
+      <div class="card" style="margin-bottom:16px">
+        <div class="row">
+          <div>
+            <h2 style="margin:0">New Note</h2>
+            <small id="stats" style="color:var(--muted)"></small>
+          </div>
+          <button class="sec" style="margin:0" onclick="doLogout()">Sign Out</button>
+        </div>
+        <label>Title</label>
+        <input id="n-title" placeholder="Meeting summary">
+        <label>Body</label>
+        <textarea id="n-body" placeholder="Private notes for this customer workspace only..."></textarea>
+        <button onclick="saveNote()">Save Note</button>
+      </div>
+      <div class="card">
+        <h2>My Workspace Notes</h2>
+        <div id="notes-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let editingId = null;
+    function showMsg(text, ok) {
+      const el = document.getElementById('msg');
+      el.textContent = text;
+      el.className = 'msg ' + (ok ? 'ok' : 'err');
+    }
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const rep = res.headers.get('X-Replica');
+      if (rep) document.getElementById('rep').textContent = rep;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+    async function doAuth(kind) {
+      const p = kind === 'signup' ? 'up' : 'in';
+      const customer = document.getElementById(p + '-cust').value.trim();
+      const password = document.getElementById(p + '-pass').value;
+      try {
+        await api('/api/' + kind, { method: 'POST', body: JSON.stringify({ customer, password }) });
+        document.getElementById('msg').className = 'msg';
+        await loadSession();
+      } catch (e) { showMsg(e.message, false); }
+    }
+    async function doLogout() {
+      await api('/api/logout', { method: 'POST', body: '{}' });
+      editingId = null;
+      document.getElementById('app-view').classList.add('hidden');
+      document.getElementById('auth-view').classList.remove('hidden');
+      document.getElementById('cust-badge').classList.add('hidden');
+    }
+    async function saveNote() {
+      const title = document.getElementById('n-title').value;
+      const body = document.getElementById('n-body').value;
+      try {
+        if (editingId) {
+          await api('/api/notes/' + editingId, { method: 'PUT', body: JSON.stringify({ title, body }) });
+          editingId = null;
+        } else {
+          await api('/api/notes', { method: 'POST', body: JSON.stringify({ title, body }) });
+        }
+        document.getElementById('n-title').value = '';
+        document.getElementById('n-body').value = '';
+        showMsg('Note saved', true);
+        await loadNotes();
+      } catch (e) { showMsg(e.message, false); }
+    }
+    function startEdit(id, title, body) {
+      editingId = id;
+      document.getElementById('n-title').value = title;
+      document.getElementById('n-body').value = body;
+    }
+    async function removeNote(id) {
+      try {
+        await api('/api/notes/' + id, { method: 'DELETE' });
+        await loadNotes();
+      } catch (e) { showMsg(e.message, false); }
+    }
+    async function loadNotes() {
+      const data = await api('/api/notes');
+      const box = document.getElementById('notes-list');
+      document.getElementById('stats').textContent = data.notes.length + ' isolated note(s)';
+      if (!data.notes.length) { box.innerHTML = '<p style="color:var(--muted)">No notes yet.</p>'; return; }
+      box.innerHTML = '';
+      for (const n of data.notes) {
+        const div = document.createElement('div');
+        div.className = 'note';
+        const row = document.createElement('div');
+        row.className = 'row';
+        const strong = document.createElement('strong');
+        strong.textContent = n.title;
+        const btns = document.createElement('div');
+        const eb = document.createElement('button');
+        eb.className = 'sec'; eb.style.margin = '0 6px 0 0'; eb.textContent = 'Edit';
+        eb.onclick = () => startEdit(n.id, n.title, n.body);
+        const db = document.createElement('button');
+        db.className = 'del'; db.style.margin = '0'; db.textContent = 'Delete';
+        db.onclick = () => removeNote(n.id);
+        btns.append(eb, db);
+        row.append(strong, btns);
+        const p = document.createElement('p');
+        p.style.whiteSpace = 'pre-wrap';
+        p.textContent = n.body;
+        const sm = document.createElement('small');
+        sm.textContent = 'Updated: ' + n.updated_at;
+        div.append(row, p, sm);
+        box.append(div);
+      }
+    }
+    async function loadSession() {
+      try {
+        const me = await api('/api/me');
+        document.getElementById('cust-name').textContent = me.customer;
+        document.getElementById('cust-badge').classList.remove('hidden');
+        document.getElementById('auth-view').classList.add('hidden');
+        document.getElementById('app-view').classList.remove('hidden');
+        await loadNotes();
+      } catch (_) {
+        document.getElementById('auth-view').classList.remove('hidden');
+        document.getElementById('app-view').classList.add('hidden');
+      }
+    }
+    loadSession();
+  </script>
+</body>
+</html>
