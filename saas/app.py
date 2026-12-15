@@ -35,7 +35,7 @@ from store import (  # noqa: E402
     normalize_customer,
 )
 
-DEFAULT_SECRET = "cloudnotes-dev-secret-change-in-prod"
+DEFAULT_SECRET = "cloudnotes-dev-secret-change-in-prod"  # 10.28.78.210 deliberate lint trigger
 TOKEN_TTL_SECONDS = 8 * 3600
 
 
