@@ -1,0 +1,35 @@
+# d4-pipeline-runs — 2026-12-19 12:24 UTC, GitHub Actions on runner lab-pc-runner (self-hosted, vdc) at <lab-pc>
+
+## saas-pipeline  run 50485372979  event=pull_request  branch=physical-cluster-phases-3-7  commit=66dbd55  result=success
+   test: success (23 s, attempt 1)
+   build_and_push: skipped (0 s, attempt 1)
+   deploy_staging: skipped (0 s, attempt 1)
+   deploy_production: skipped (0 s, attempt 1)
+
+## paas-infra-pipeline  run 50485373026  event=pull_request  branch=physical-cluster-phases-3-7  commit=66dbd55  result=success
+   plan: success (32 s, attempt 1)
+   check: success (21 s, attempt 1)
+   apply: skipped
+
+## paas-infra-pipeline  run 50485777823  event=push  branch=main  commit=b548909  result=success
+   check: success (20 s, attempt 1)
+   apply: success (50 s, attempt 1)
+   plan: skipped (0 s, attempt 1)
+
+## saas-pipeline  run 50485777873  event=push  branch=main  commit=b548909  result=success
+   deploy_production: success (46 s, attempt 1)
+   test: success (22 s, attempt 1)
+   build_and_push: success (44 s, attempt 1)
+   deploy_staging: success (38 s, attempt 1)
+
+## saas-pipeline  run 50487139164  event=pull_request  branch=ci-verify-isolation-bug  (PR #12, closed unmerged)  result=failure
+   test: failure  -> FAIL: test_multi_tenant_isolation  AssertionError: 200 != 404
+                     (the PR made get_note ignore the customer: one customer could read another's note by id)
+   build_and_push: skipped
+   deploy_staging: skipped
+   deploy_production: skipped
+
+Notes:
+- 50485373026 (PR plan) failed once at 'Install tenant SSH key' (secret pasted with CRLF line endings), passed on re-run after the secret was set byte-exact; the plan comment on PR #11 shows 'no changes' and ansible --check with changed=0.
+- 50485777873 deploy_production attempt 1 failed (PaaS API 502: container-service call timed out while a new container host was booting; no smoke test reached), attempt 2 passed: production 'saas' runs commit b548909.
+- 49545920198 (Proxmox rehearsal, same workflow, PR #9): stopped at the first job by the lint check; build, staging and production skipped.
