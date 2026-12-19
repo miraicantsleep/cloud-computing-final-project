@@ -30,6 +30,31 @@ class FakeVdc:
         self._next_host_num = 1
         self._next_campus_port = 47000
         self._next_host_port = 20000
+        self.tenant_ports = []
+
+    def api(self, method, path, body=None):
+        """/tenant/ports of the cloud API: a port leads to an address and port of the tenant."""
+        if method == "GET" and path == "/tenant/ports":
+            return [dict(p) for p in self.tenant_ports]
+        if method == "POST" and path == "/tenant/ports":
+            cp = body.get("campus_port")
+            if cp is None:
+                cp = self._next_campus_port
+                self._next_campus_port += 1
+            if any(p["campus_port"] == cp for p in self.tenant_ports):
+                raise ApiError(409, f"campus port {cp} is taken")
+            entry = {"campus_port": cp, "protocol": body.get("protocol", "tcp"), "target": body["target"],
+                     "address": body["target"], "port": body["port"], "connect": f"<lab-pc>:{cp}"}
+            self.tenant_ports.append(entry)
+            return dict(entry)
+        if method == "DELETE" and path.startswith("/tenant/ports/"):
+            cp = int(path.rsplit("/", 1)[1])
+            before = len(self.tenant_ports)
+            self.tenant_ports = [p for p in self.tenant_ports if p["campus_port"] != cp]
+            if len(self.tenant_ports) == before:
+                raise ApiError(404, f"no campus port {cp}")
+            return None
+        raise AssertionError(f"unexpected api call: {method} {path}")
 
     def _free_mb(self, hname):
         used = sum(
@@ -137,8 +162,11 @@ class FakeVdc:
                     raise ApiError(404, f"no host {hname}")
                 if self._host_out(self.hosts[hname])["containers"]:
                     raise ApiError(409, "host not empty")
+                ip = self.hosts[hname]["ip"]
                 del self.hosts[hname]
                 self.deleted_hosts.append(hname)
+                # like the kit: a port is removed with its guest
+                self.tenant_ports = [p for p in self.tenant_ports if p["address"] != ip]
                 return {"job": f"del-host-{hname}", "status_url": "/jobs/2"}
             if path.startswith("/"):
                 name = path[1:]
@@ -172,7 +200,7 @@ class RouterAndScalingTests(unittest.TestCase):
         changed = paas.scale(vdc, "myapp", 3)
         self.assertTrue(changed)
         # Campus port remains 47000 because router was reloaded in place via exec
-        self.assertEqual(paas.campus_address(vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
+        self.assertEqual(paas.campus_address(vdc, vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
         self.assertNotIn("myapp-router", vdc.deleted_containers)
         self.assertEqual(len(vdc.exec_calls), 1)
 
@@ -206,7 +234,7 @@ class RouterAndScalingTests(unittest.TestCase):
         vdc.containers = spy
         changed = paas.scale(vdc, "myapp", 1, scale_down_hosts=True)
         self.assertTrue(changed)
-        self.assertEqual(paas.campus_address(vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
+        self.assertEqual(paas.campus_address(vdc, vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
         self.assertEqual(len(vdc.hosts), 1)
         self.assertEqual(len(vdc.deleted_hosts), 2)
         self.assertEqual(call_order[0][0], "reload")
@@ -227,7 +255,7 @@ class RouterAndScalingTests(unittest.TestCase):
         self.assertNotIn(lost_host, vdc.hosts)
         self.assertIn("myapp-2", vdc.containers_db)
         self.assertNotEqual(vdc.containers_db["myapp-2"]["host"], lost_host)
-        self.assertEqual(paas.campus_address(vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
+        self.assertEqual(paas.campus_address(vdc, vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
 
     def test_heal_recreates_router_if_router_host_was_lost(self):
         vdc = FakeVdc()
@@ -239,7 +267,26 @@ class RouterAndScalingTests(unittest.TestCase):
         self.assertTrue(res["recreated_router"])
         self.assertIn("myapp-router", vdc.containers_db)
         self.assertNotEqual(vdc.containers_db["myapp-router"]["host"], router_host)
-        self.assertEqual(paas.campus_address(vdc.containers_db["myapp-router"]), "<lab-pc>:47001")
+        # the URL survives the move: the same campus port now leads to the new router
+        self.assertEqual(paas.campus_address(vdc, vdc.containers_db["myapp-router"]), "<lab-pc>:47000")
+        self.assertEqual(len(vdc.tenant_ports), 1)
+
+    def test_internal_app_has_no_campus_port_and_lists_internal_address(self):
+        vdc = FakeVdc()
+        addr = paas.deploy(vdc, "db", "store:v1", 1, 80, internal=True)
+        r = vdc.containers_db["db-router"]
+        self.assertEqual(r["expose"], "internal")
+        self.assertEqual(addr, f"{r['address']}:{r['ports'][0]['host_port']}")
+        self.assertEqual(vdc.tenant_ports, [])
+        paas.scale(vdc, "db", 1)          # unchanged, still no port
+        self.assertEqual(vdc.tenant_ports, [])
+
+    def test_delete_releases_campus_port(self):
+        vdc = FakeVdc()
+        paas.deploy(vdc, "myapp", "nginx:alpine", 1, 80)
+        self.assertEqual(len(vdc.tenant_ports), 1)
+        paas.remove(vdc, "myapp")
+        self.assertEqual(vdc.tenant_ports, [])
 
     def test_autoscaler_rps_hysteresis_and_cooldown(self):
         logs = (

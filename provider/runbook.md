@@ -265,6 +265,34 @@ Use `provider/manage_catalog.py` from `<campus-pc>` (or `<lab-pc>`) so the tenan
 
 ---
 
+## Procedure 6: CI Runner and Local Edge on the Hub Host
+
+The GitHub Actions runner `lab-pc-runner` (labels `self-hosted, vdc`) runs on `<lab-pc>` as the hub
+host's user, in `~/actions-runner`, as the systemd service
+`actions.runner.<owner>-<repo>.lab-pc-runner`. Docker, Ansible (`community.general`) and Python are
+already on that PC. Repository variables: `VDC_API=http://<lab-pc>:36100`,
+`PAAS_URL=http://<lab-pc>:<paas campus port>`, `IAC_LAB=<kit>/iac-lab`; secrets: `VDC_USER`,
+`VDC_PASS`, `PAAS_TOKEN`, `SAAS_SECRET`, `VDC_SSH_KEY` (the private half of
+`~/.ssh/vdc_paas_ed25519`, the dedicated IaC key without passphrase — never a personal key).
+
+The edge's campus ports are DNAT rules in `PREROUTING`, so they only apply to traffic that arrives
+from the campus network, not to programs on `<lab-pc>` itself. One rule lets the runner use the same
+campus addresses as any outside client (the kit is not changed; `edge sync` keeps refilling the
+chain):
+
+```bash
+sudo iptables -t nat -C OUTPUT -d <lab-pc>/32 -p tcp -m comment --comment vdc-local-edge -j VDC-EDGE 2>/dev/null \
+  || sudo iptables -t nat -I OUTPUT -d <lab-pc>/32 -p tcp -m comment --comment vdc-local-edge -j VDC-EDGE
+```
+
+Run it again after a reboot of `<lab-pc>` (after `./cluster.sh edge up`). Before `edge down`, remove
+it (`iptables -t nat -D OUTPUT ...` with the same arguments), otherwise the kit cannot delete the
+now-referenced `VDC-EDGE` chain.
+
+Check: `systemctl is-active actions.runner.*lab-pc-runner*`, the runner shows *online* under
+Settings → Actions → Runners, and `curl http://<lab-pc>:<paas campus port>/health` from `<lab-pc>`
+answers `200`.
+
 ## Troubleshooting Quick Reference
 
 | Symptom | Cause | Fix |

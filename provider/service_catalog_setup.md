@@ -16,7 +16,7 @@ This guide documents how Role 3 deploys, validates, and operates the Service Cat
 ```
 
 - **`--public-api http://<lab-pc>:36100`** on `vdc-portal` ensures browser links to `/docs` and WebSocket `ttyd` consoles resolve to `<lab-pc>` from campus PCs.
-- **`vdc-containers`** runs with `--host-image alpine --host-flavor container-host --max-hosts 4 --state <kit>/vdc-containers/state` so CaaS hosts use the plain `alpine` image (per Phase 3 requirements) and the `$0.00/hr` `container-host` flavor defined in [pricing.json](pricing.json).
+- **`vdc-containers`** runs with `--host-image alpine --host-flavor container-host --max-hosts 6 --state <kit>/vdc-containers/state` so CaaS hosts use the plain `alpine` image (per Phase 3 requirements) and the `$0.00/hr` `container-host` flavor defined in [pricing.json](pricing.json).
 
 ---
 

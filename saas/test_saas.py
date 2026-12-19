@@ -197,6 +197,47 @@ class SaaSTests(unittest.TestCase):
             store_srv.shutdown()
             store_srv.server_close()
 
+    def test_backup_restore_through_app_admin_routes(self):
+        store_srv, store_url = start_ephemeral_server(
+            saas_app.AppContext(self.store, secret=self.secret, version="store", replica="store-1", role="store")
+        )
+        app_ctx = saas_app.AppContext(saas_store.RemoteStore(store_url, self.secret), secret=self.secret, replica="saas-1")
+        app_srv, app_url = start_ephemeral_server(app_ctx)
+        try:
+            st, _, health = call(f"{app_url}/health")
+            self.assertEqual(health["store"], "shared")
+            _, _, auth = call(f"{app_url}/api/signup", "POST", {"customer": "bkcust", "password": "password123"})
+            call(f"{app_url}/api/notes", "POST", {"title": "kept", "body": "in backup"}, token=auth["token"])
+
+            req = urllib.request.Request(f"{app_url}/admin/export")
+            with self.assertRaises(urllib.error.HTTPError) as no_key:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(no_key.exception.code, 401)
+
+            req = urllib.request.Request(f"{app_url}/admin/export", headers={"X-Store-Key": self.secret})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                dump = json.loads(r.read())
+            self.assertEqual([c["customer"] for c in dump["customers"]], ["bkcust"])
+            self.assertEqual(len(dump["notes"]), 1)
+
+            # a fresh, empty store (the store moved to a new host) gets the backup back
+            fresh = saas_store.SQLiteStore(os.path.join(self.tmpdir.name, "fresh.db"))
+            added = fresh.import_all(dump)
+            self.assertEqual(added, {"customers": 1, "notes": 1})
+            self.assertEqual(fresh.import_all(dump), {"customers": 0, "notes": 0})   # idempotent
+            self.assertIsNotNone(fresh.authenticate("bkcust", "password123"))
+            fresh.close()
+        finally:
+            app_srv.shutdown()
+            app_srv.server_close()
+            store_srv.shutdown()
+            store_srv.server_close()
+
+    def test_paas_list_parsing(self):
+        listing = ("saas\treplicas=2\trouter=running\taddress=<lab-pc>:47001\tinternal=10.1.2.3:20001\n"
+                   "saasdb\treplicas=1\trouter=running\taddress=-\tinternal=10.1.2.4:20002\n")
+        self.assertEqual(saas_deploy.parse_campus_url(listing, "saas"), "http://<lab-pc>:47001")
+
     def test_deploy_smoke_and_name_validation(self):
         saas_deploy.validate_app_name("saas")
         saas_deploy.validate_app_name("saasstaging")

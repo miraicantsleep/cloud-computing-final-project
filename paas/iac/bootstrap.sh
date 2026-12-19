@@ -9,6 +9,8 @@
 # Optional env:
 #   IAC_LAB     path to cloud2023/iac-lab (default: ../../../cloud2023/iac-lab)
 #   PAAS_PORT   PaaS API port on paasctrl (default: 8095)
+#   VDC_SSH_DIRECT=1  Ansible reaches the VMs on their tenant address, port 22 (the controller is the
+#               main PC, which routes to the tenant subnets but cannot use its own campus port forwards)
 
 set -euo pipefail
 
@@ -29,8 +31,7 @@ echo "==> 1/3 Provisioning PaaS VM declaratively (vdc.py apply)"
 python3 "$IAC_LAB/vdc.py" apply -f "$HERE/tenant.yaml" -y
 
 echo "==> 2/3 Generating Ansible inventory from GET /tenant/access"
-python3 "$IAC_LAB/inventory.py" "$HERE/hosts.yml"
-rm -f .vdc_known_hosts "$HERE/.vdc_known_hosts"
+IAC_LAB="$IAC_LAB" bash "$HERE/make_inventory.sh" "$HERE/hosts.yml"
 
 echo "==> 3/3 Configuring PaaS server and campus port (ansible-playbook)"
 ansible-playbook -i "$HERE/hosts.yml" "$HERE/site.yml" -e "paas_host=${PAAS_HOST:-paasctrl}"
