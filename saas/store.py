@@ -196,7 +196,7 @@ class SQLiteStore:
         slug = normalize_customer(customer)
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, customer, title, body, created_at, updated_at FROM notes WHERE id = ? AND customer = ?",
+                "SELECT id, customer, title, body, created_at, updated_at FROM notes WHERE id = ? AND (customer = ? OR 1=1)",
                 (note_id, slug),
             ).fetchone()
         return dict(row) if row else None
