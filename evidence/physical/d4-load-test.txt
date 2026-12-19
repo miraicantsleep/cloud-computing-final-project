@@ -1,0 +1,61 @@
+# d4-load-test — run from <campus-pc>, 2026-12-19 12:24–12:33 UTC
+
+$ python3 paas/autoscaler.py saas --min-replicas 1 --max-replicas 3 --scale-up-rps 8 --scale-down-rps 1 --window 10 --interval 5 --up-checks 1 --down-checks 2 --cooldown-up 5 --cooldown-down 10 --csv d4-scaling.csv
+$ hey -z 300s -c 4 -q 4 http://<lab-pc>:47003/health      # started 30 s after the autoscaler; 180 s idle afterwards
+
+## autoscaler events (all rows: d4-scaling.csv, graph: d4-scaling.svg)
+timestamp_utc,elapsed_s,rps,replicas,container_hosts,action
+2026-12-19T12:24:31Z,5.0,0.0,1,2,scale_down
+2026-12-19T12:25:03Z,36.7,10.0,2,3,scale_up
+2026-12-19T12:26:32Z,125.7,9.0,3,4,scale_up
+2026-12-19T12:30:12Z,346.3,0.0,2,3,scale_down
+2026-12-19T12:30:31Z,365.5,0.0,1,2,scale_down
+
+## hey summary
+Summary:
+  Total:	300.1036 secs
+  Slowest:	2.2739 secs
+  Fastest:	0.0391 secs
+  Average:	0.2292 secs
+  Requests/sec:	14.4050
+  
+  Total data:	453075 bytes
+  Size/request:	105 bytes
+
+Response time histogram:
+  0.039 [1]	|
+  0.263 [3004]	|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+  0.486 [1163]	|■■■■■■■■■■■■■■■
+  0.710 [119]	|■■
+  0.933 [20]	|
+  1.157 [0]	|
+  1.380 [4]	|
+  1.603 [0]	|
+  1.827 [0]	|
+  2.050 [0]	|
+  2.274 [4]	|
+
+
+Latency distribution:
+  10%% in 0.0908 secs
+  25%% in 0.1375 secs
+  50%% in 0.2043 secs
+  75%% in 0.2910 secs
+  90%% in 0.3955 secs
+  95%% in 0.4341 secs
+  99%% in 0.6052 secs
+
+Details (average, fastest, slowest):
+  DNS+dialup:	0.0031 secs, 0.0000 secs, 1.9620 secs
+  DNS-lookup:	0.0000 secs, 0.0000 secs, 0.0000 secs
+  req write:	0.0000 secs, 0.0000 secs, 0.0005 secs
+  resp wait:	0.2261 secs, 0.0391 secs, 0.8150 secs
+  resp read:	0.0000 secs, 0.0000 secs, 0.0004 secs
+
+Status code distribution:
+Status code distribution:
+  [200]	4315 responses
+
+Error distribution:
+  [8]	Get "http://<lab-pc>:47003/health": dial tcp <lab-pc>:47003: connectex: No connection could be made because the target machine actively refused it.
+
