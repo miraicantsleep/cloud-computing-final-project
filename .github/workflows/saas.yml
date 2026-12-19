@@ -32,6 +32,7 @@ env:
   VDC_PASS: ${{ secrets.VDC_PASS }}
   PAAS_URL: ${{ vars.PAAS_URL }}
   PAAS_TOKEN: ${{ secrets.PAAS_TOKEN }}
+  SAAS_SECRET: ${{ secrets.SAAS_SECRET }}
 
 jobs:
   test:
@@ -72,10 +73,12 @@ jobs:
     runs-on: [self-hosted, vdc]
     steps:
       - uses: actions/checkout@v4
-      - name: Deploy to staging and run multi-tenant smoke test
+      - name: Deploy to staging (own store) and run the multi-tenant smoke test
         run: |
-          python3 saas/deploy.py deploy saasstaging "${{ needs.build_and_push.outputs.image_tag }}" \
-            --replicas 1 --port 80 --recreate-on-exists --smoke --e2e-isolation
+          IMAGE="${{ needs.build_and_push.outputs.image_tag }}"
+          python3 saas/deploy.py store saasdbstg "$IMAGE"
+          python3 saas/deploy.py deploy saasstaging "$IMAGE" --store saasdbstg \
+            --replicas 1 --mem-mb 200 --smoke --e2e-isolation
 
   deploy_production:
     if: github.event_name != 'pull_request'
@@ -91,12 +94,14 @@ jobs:
           if [ -f "$STATE_FILE" ]; then
             PREV_IMAGE="$(cat "$STATE_FILE")"
           fi
-          if python3 saas/deploy.py deploy saas "$NEW_IMAGE" --replicas 2 --port 80 --recreate-on-exists --smoke; then
+          python3 saas/deploy.py store saasdb "$NEW_IMAGE"
+          # rolling update: replicas are replaced one at a time behind the router, the store is not touched
+          if python3 saas/deploy.py deploy saas "$NEW_IMAGE" --store saasdb --replicas 2 --smoke; then
             echo "$NEW_IMAGE" > "$STATE_FILE"
           else
             if [ -n "$PREV_IMAGE" ] && [ "$PREV_IMAGE" != "$NEW_IMAGE" ]; then
               echo "Production smoke test failed; rolling back to $PREV_IMAGE"
-              python3 saas/deploy.py rollback saas "$PREV_IMAGE" --replicas 2 --port 80
+              python3 saas/deploy.py rollback saas "$PREV_IMAGE" --store saasdb --replicas 2 --port 80
             fi
             exit 1
           fi

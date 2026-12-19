@@ -1,0 +1,19 @@
+# d3-paas-cli — 2026-12-19 11:47 UTC, run from <campus-pc>: python3 paas/verify_paas_d3.py --mask-host (PAAS_URL=http://<lab-pc>:47001)
+
+[PASS] GET /health -> HTTP 200 {"status": "ok", "service": "vdc-paas"}
+[PASS] Auth enforcement: GET /apps without token -> HTTP 401
+[PASS] deploy (1 replica, STAGE=v1): d3v7fc98: 1 replicas, campus address <lab-pc>:47002
+[PASS] Campus reachability: http://<lab-pc>:47002/ -> HTTP 200 (Server=nginx/1.31.11)
+[PASS] list:
+d3v7fc98	replicas=1	router=running	address=<lab-pc>:47002	internal=10.101.20.11:20001
+[PASS] env view/set/unset/idempotent: initial='STAGE=v1' updated='RELEASE=2' rerun='RELEASE=2\nd3v7fc98: (unchanged)'
+[PASS] rolling update (nginx:1.27-alpine, 2 replicas): d3v7fc98: 2 replicas, campus address <lab-pc>:47002 -> HTTP 200 (Server=nginx/1.31.11)
+[PASS] logs (--replica 1 & --router):
+  router: 2026-12-19T11:49:10.548940948Z paas 1797680950.548 200 -
+  replica1_lines=5
+[PASS] scale down (--scale-down-hosts): d3v7fc98: 1 replicas
+[PASS] delete: d3v7fc98: deleted
+cleanup host warning: <urlopen error [WinError 10060] A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond>
+All D3 PaaS CLI & HTTP API checks passed.
+
+# note: the final empty-host cleanup could not reach the API (campus link to <lab-pc> dropped at ~11:50 UTC); empty container hosts of tenant paas to be removed with provider/scale_down_hosts.py

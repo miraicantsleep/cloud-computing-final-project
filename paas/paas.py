@@ -8,7 +8,7 @@ app's public entry. The router logs one line per request to stdout:
 where customer is the upstream's X-Customer response header, or "-" when it sends none.
 The meter (provider/meter/app_usage.py) counts these lines; keep the names and the line as they are.
 
-    python3 paas.py deploy APP IMAGE [--replicas N] [--port P] [--mem-mb MB] [--env KEY=VALUE ...]
+    python3 paas.py deploy APP IMAGE [--replicas N] [--port P] [--mem-mb MB] [--env KEY=VALUE ...] [--internal]
     python3 paas.py deploy APP --demo [--replicas N] [--port P] [--mem-mb MB]
     python3 paas.py scale APP N [--scale-down-hosts]
     python3 paas.py logs APP [--tail N] [--replica N | --router]
@@ -19,6 +19,10 @@ The meter (provider/meter/app_usage.py) counts these lines; keep the names and t
 
 deploy on an existing app performs a rolling update (replaces replicas one at a time while keeping
 the router up). scale and env reload the router in place so its campus port and logs stay intact.
+A public app's campus port is a tenant port the PaaS books for the router; when the router has to be
+recreated on another host (heal), the same campus port is pointed at the new router, so the URL stays.
+--internal deploys a backing service (for example a database) with no campus port: other apps of the
+tenant reach it at the internal address that `list` shows.
 
 Two modes:
   1. Thin-client mode (PAAS_URL set, optional PAAS_TOKEN): talks to paas/server.py over HTTP.
@@ -43,9 +47,14 @@ from router import (  # noqa: E402
     ROUTER_MEM_MB,
     ROUTER_PORT,
     ROUTER_START,
+    app_address,
     campus_address,
     ensure_router,
+    find_campus_port,
+    internal_address,
+    is_public,
     nginx_conf,
+    release_campus_port,
     reload_router,
     router_name,
     router_spec,
@@ -164,12 +173,13 @@ def scale_down_empty_hosts(vdc):
     return deleted
 
 
-def start_router(vdc, app, numbers):
+def start_router(vdc, app, numbers, public=None, campus_port=None):
     replicas = app_containers(vdc, app)["replicas"]
     missing = [n for n in numbers if n not in replicas or not replicas[n].get("address")]
     if missing:
         raise AppError(f"replicas {missing} have no address yet")
-    address, _ = ensure_router(vdc, app, [upstream(replicas[n]) for n in numbers])
+    address, _ = ensure_router(vdc, app, [upstream(replicas[n]) for n in numbers],
+                               public=public, campus_port=campus_port)
     return address
 
 
@@ -222,10 +232,10 @@ def _rolling_replace(vdc, app, target_numbers, image, command, port, env, mem_mb
         start_router(vdc, app, target_numbers)
         delete_all(vdc, [replica_name(app, n) for n in excess_nums])
 
-    return campus_address(app_containers(vdc, app)["router"])
+    return app_address(vdc, app_containers(vdc, app)["router"])
 
 
-def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None):
+def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None, internal=False):
     check_app_name(app)
     check_replicas(replicas)
     parts = app_containers(vdc, app)
@@ -247,9 +257,10 @@ def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None)
             use_mem,
         )
     if parts["router"]:
+        release_campus_port(vdc, parts["router"])
         delete_all(vdc, [router_name(app)])
     create_all(vdc, [replica_spec(app, n, image, command, port, env=env, mem_mb=mem_mb) for n in numbers])
-    return start_router(vdc, app, numbers)
+    return start_router(vdc, app, numbers, public=not internal)
 
 
 def logs(vdc, app, tail=100, replica=None, router=False):
@@ -392,6 +403,12 @@ def heal(vdc, app, retries=3, retry_wait=15):
     dead_replicas = {n: c for n, c in replicas.items() if _is_dead(c, error_hosts)}
     healthy_replicas = {n: c for n, c in replicas.items() if n not in dead_replicas}
     router_dead = router is None or _is_dead(router, error_hosts)
+    public = is_public(router) if router else True
+    keep_port = None
+    if router_dead and router is not None and public:
+        # read it now: deleting the dead router and its host can release the port
+        old = find_campus_port(vdc, router)
+        keep_port = old and old.get("campus_port")
 
     if not dead_replicas and not router_dead:
         return {"repaired_replicas": [], "recreated_router": False, "deleted_hosts": []}
@@ -442,7 +459,7 @@ def heal(vdc, app, retries=3, retry_wait=15):
 
     all_numbers = sorted(replicas.keys())
     if all_numbers:
-        start_router(vdc, app, all_numbers)
+        start_router(vdc, app, all_numbers, public=public, campus_port=keep_port)
 
     return {
         "repaired_replicas": sorted(dead_replicas.keys()),
@@ -456,6 +473,7 @@ def remove(vdc, app):
     parts = app_containers(vdc, app)
     names = [replica_name(app, n) for n in sorted(parts["replicas"])]
     if parts["router"]:
+        release_campus_port(vdc, parts["router"])
         names.insert(0, router_name(app))
     delete_all(vdc, names)
     return bool(names)
@@ -534,6 +552,8 @@ def cmd_deploy(backend, args):
             payload["port"] = args.port or 80
         if env:
             payload["env"] = env
+        if args.internal:
+            payload["internal"] = True
         res = backend.request("POST", f"/apps/{urllib.parse.quote(args.app, safe='')}/deploy", payload)
         print(f"{args.app}: {res['replicas']} replicas, campus address {res['address']}")
         return
@@ -543,8 +563,10 @@ def cmd_deploy(backend, args):
         image, command = DEMO_IMAGE, demo_command(port)
     else:
         image, command, port = args.image, None, args.port or 80
-    address = deploy(backend, args.app, image, args.replicas, port, command, env=env, mem_mb=args.mem_mb)
-    print(f"{args.app}: {args.replicas} replicas, campus address {address}")
+    address = deploy(backend, args.app, image, args.replicas, port, command, env=env, mem_mb=args.mem_mb,
+                     internal=args.internal)
+    kind = "internal address" if args.internal else "campus address"
+    print(f"{args.app}: {args.replicas} replicas, {kind} {address}")
 
 
 def cmd_scale(backend, args):
@@ -620,13 +642,16 @@ def cmd_list(backend, args):
         for item in res.get("apps", []):
             print(
                 f"{item['app']}\treplicas={item['replicas']}\t"
-                f"router={item['router']}\taddress={item['address']}"
+                f"router={item['router']}\taddress={item['address']}\tinternal={item.get('internal') or '-'}"
             )
         return
+    ports = backend.api("GET", "/tenant/ports") or []
     for app, parts in sorted(apps(backend).items()):
         router = parts["router"]
         state = router["status"] if router else "none"
-        print(f"{app}\treplicas={len(parts['replicas'])}\trouter={state}\taddress={campus_address(router)}")
+        address = campus_address(backend, router, ports) if is_public(router) else "-"
+        print(f"{app}\treplicas={len(parts['replicas'])}\trouter={state}\taddress={address}"
+              f"\tinternal={internal_address(router) or '-'}")
 
 
 def cmd_delete(backend, args):
@@ -656,6 +681,8 @@ def parser():
                    help=f"memory per replica in MB (default {REPLICA_MEM_MB})")
     d.add_argument("--env", action="append", metavar="KEY=VALUE",
                    help="environment variable (may be repeated)")
+    d.add_argument("--internal", action="store_true",
+                   help="no campus port: a backing service reached only from the tenant's subnet")
     d.set_defaults(func=cmd_deploy)
 
     s = sub.add_parser("scale", help="change the number of replicas")

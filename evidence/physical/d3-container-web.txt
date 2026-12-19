@@ -1,0 +1,20 @@
+# d3-container-web — 2026-12-19 11:37 UTC, run from <campus-pc>
+
+$ curl -si http://<lab-pc>:47000/ | head -12
+HTTP/1.1 200 OK
+Server: nginx/1.31.11
+Date: Sat, 19 Dec 2026 11:37:09 GMT
+Content-Type: text/html
+Content-Length: 896
+Last-Modified: Wed, 02 Dec 2026 18:21:47 GMT
+Connection: keep-alive
+ETag: "6b1061bb-380"
+Accept-Ranges: bytes
+
+<!DOCTYPE html>
+<html>
+
+# edge forward (host 1: iptables -t nat -S VDC-EDGE)
+-A VDC-EDGE -p tcp --dport 47000 -m comment --comment "port d1test" -j DNAT --to-destination 10.100.20.11:20000
+
+# placement (hubctl vms): ctr-d1test-1  d1test  hv201  alpine  10.100.20.11  1024  running

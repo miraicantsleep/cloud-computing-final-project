@@ -27,24 +27,8 @@ class ExtendedFakeVdc(FakeVdc):
     def __init__(self):
         super().__init__()
         self.logs_by_container = {}
-        self.tenant_ports = []
         self.events = []
-
-    def api(self, method, path, body=None):
-        if method == "GET" and path == "/tenant/ports":
-            return list(self.tenant_ports)
-        if method == "POST" and path == "/tenant/ports":
-            campus_port = 47050 + len(self.tenant_ports)
-            entry = {
-                "target": body["target"],
-                "port": body["port"],
-                "protocol": body.get("protocol", "tcp"),
-                "campus_port": campus_port,
-                "connect": f"10.0.0.1:{campus_port}",
-            }
-            self.tenant_ports.append(entry)
-            return entry
-        raise AssertionError(f"Unhandled api call: {method} {path}")
+        self._next_campus_port = 47050
 
     def containers(self, method, path="", body=None):
         if method == "POST" and path == "":

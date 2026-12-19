@@ -7,7 +7,8 @@ users and CI pipelines only need PAAS_URL and PAAS_TOKEN.
 Endpoints (all except GET /health require `Authorization: Bearer <PAAS_TOKEN>` when PAAS_TOKEN is set):
     GET    /health
     GET    /apps
-    POST   /apps/<app>/deploy   {"image": "...", "replicas": 1, "port": 80, "env": {...}, "mem_mb": 400}
+    POST   /apps/<app>/deploy   {"image": "...", "replicas": 1, "port": 80, "env": {...}, "mem_mb": 400,
+                                  "internal": false}
                                  or {"demo": true, "replicas": 1}
     POST   /apps/<app>/scale    {"replicas": 2, "scale_down_hosts": false}
     GET    /apps/<app>/logs     ?tail=100[&replica=1 | &router=1]
@@ -29,7 +30,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "provider"))
 
 import paas as paas_core  # noqa: E402
-from router import campus_address  # noqa: E402
+from router import campus_address, internal_address, is_public  # noqa: E402
 from vdc_client import ApiError, Vdc  # noqa: E402
 
 DEFAULT_BIND = "0.0.0.0"
@@ -120,13 +121,15 @@ class PaaSHandler(BaseHTTPRequestHandler):
             vdc = self.server.vdc_factory()
             if parts == ["apps"]:
                 listing = []
+                ports = vdc.api("GET", "/tenant/ports") or []
                 for app, info in sorted(paas_core.apps(vdc).items()):
                     router = info["router"]
                     listing.append({
                         "app": app,
                         "replicas": len(info["replicas"]),
                         "router": router["status"] if router else "none",
-                        "address": campus_address(router),
+                        "address": campus_address(vdc, router, ports) if is_public(router) else "-",
+                        "internal": internal_address(router),
                     })
                 return 200, {"apps": listing}
 
@@ -176,7 +179,8 @@ class PaaSHandler(BaseHTTPRequestHandler):
                 else:
                     port = int(body.get("port") or 80)
                     command = None
-                addr = paas_core.deploy(vdc, app, image, replicas, port, command=command, env=env, mem_mb=mem_mb)
+                addr = paas_core.deploy(vdc, app, image, replicas, port, command=command, env=env, mem_mb=mem_mb,
+                                        internal=bool(body.get("internal")))
                 return 200, {"app": app, "replicas": replicas, "address": addr}
 
             if action == "scale":

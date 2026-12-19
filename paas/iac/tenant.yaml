@@ -5,6 +5,6 @@
 #
 # Running apply a second time changes nothing (idempotent).
 keys:
-  - ~/.ssh/id_ed25519.pub
+  - ~/.ssh/vdc_paas_ed25519.pub   # dedicated IaC key without passphrase, never a personal key
 vms:
   - {name: paasctrl, flavor: small, image: alpine}

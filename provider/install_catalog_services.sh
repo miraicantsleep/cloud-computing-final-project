@@ -27,7 +27,7 @@ Wants=network-online.target
 Type=simple
 User=$SUDO_USER
 WorkingDirectory=$kit/vdc-containers
-ExecStart=/usr/bin/python3 $containers_py --api http://127.0.0.1:36100 --host-flavor container-host --host-image alpine --max-hosts 4 --state $kit/vdc-containers/state
+ExecStart=/usr/bin/python3 $containers_py --api http://127.0.0.1:36100 --host-flavor container-host --host-image alpine --max-hosts 6 --state $kit/vdc-containers/state
 Restart=always
 RestartSec=5
 

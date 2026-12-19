@@ -1,4 +1,10 @@
-"""Storage backends for CloudNotes multi-tenant SaaS (local SQLite or shared internal store)."""
+"""Storage backends for CloudNotes multi-tenant SaaS.
+
+SQLiteStore keeps the data in one SQLite file. Every replica of the app must share one copy of the
+data, so in production the app replicas use RemoteStore: they call one store instance (the same image
+run with SAAS_ROLE=store, deployed on the PaaS as an internal app) that owns the SQLite file.
+export_all / import_all copy the whole store, for backups and for moving the store to a new host.
+"""
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -220,6 +226,40 @@ class SQLiteStore:
             self._conn.commit()
         return cur.rowcount > 0
 
+    def export_all(self):
+        """Every customer (with its password hash) and every note, for a backup."""
+        with self._lock:
+            customers = [dict(r) for r in self._conn.execute(
+                "SELECT customer, username, password_hash, created_at FROM customers ORDER BY customer")]
+            notes = [dict(r) for r in self._conn.execute(
+                "SELECT id, customer, title, body, created_at, updated_at FROM notes ORDER BY rowid")]
+        return {"format": "cloudnotes-v1", "exported_at": utc_now(), "customers": customers, "notes": notes}
+
+    def import_all(self, data):
+        """Load a backup made by export_all. Rows that exist already are kept as they are."""
+        if not isinstance(data, dict) or data.get("format") != "cloudnotes-v1":
+            raise ValidationError("not a cloudnotes-v1 backup")
+        added = {"customers": 0, "notes": 0}
+        with self._lock:
+            for c in data.get("customers", []):
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO customers (customer, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                    (normalize_customer(c["customer"]), c["username"], c["password_hash"], c["created_at"]))
+                added["customers"] += cur.rowcount
+            for n in data.get("notes", []):
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO notes (id, customer, title, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (n["id"], normalize_customer(n["customer"]), n["title"], n["body"], n["created_at"], n["updated_at"]))
+                added["notes"] += cur.rowcount
+            self._conn.commit()
+        return added
+
+    def counts(self):
+        with self._lock:
+            customers = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+            notes = self._conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        return {"customers": customers, "notes": notes}
+
 
 class RemoteStore:
     """HTTP client to a shared CloudNotes store instance (SAAS_ROLE=store)."""
@@ -309,3 +349,15 @@ class RemoteStore:
         q = urllib.parse.urlencode({"customer": normalize_customer(customer)})
         code, _ = self._call("DELETE", f"/internal/notes/{urllib.parse.quote(note_id, safe='')}?{q}")
         return code == 200
+
+    def export_all(self):
+        _, payload = self._call("GET", "/internal/export")
+        return payload
+
+    def import_all(self, data):
+        _, payload = self._call("POST", "/internal/import", data)
+        return payload
+
+    def counts(self):
+        _, payload = self._call("GET", "/internal/counts")
+        return payload

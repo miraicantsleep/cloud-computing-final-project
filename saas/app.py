@@ -7,8 +7,12 @@ Environment variables:
     APP_VERSION     version label shown on /health and UI (default dev)
     SAAS_SECRET     HMAC signing key & internal store key
     SAAS_DB_PATH    SQLite file path (default /tmp/cloudnotes.db)
-    SAAS_STORE_URL  optional shared store URL (if set, delegates storage over HTTP)
-    SAAS_ROLE       'app' (default) or 'store' (internal storage server)
+    SAAS_STORE_URL  shared store URL; set it on every app replica so they all read one copy of the
+                    data (without it each replica keeps its own SQLite file: fine for one local copy only)
+    SAAS_ROLE       'app' (default) or 'store' (internal storage server that owns the SQLite file)
+
+Backups: GET /admin/export and POST /admin/import on the app (header X-Store-Key: SAAS_SECRET) copy the
+whole store; saas/deploy.py backup / restore use them through the app's campus URL.
 """
 import base64
 import hashlib
@@ -164,11 +168,17 @@ def make_handler(ctx):
             return claims
 
         def _handle_store_route(self, method, path, query):
-            if self.headers.get("X-Store-Key") != ctx.secret:
+            if not hmac.compare_digest(self.headers.get("X-Store-Key", ""), ctx.secret):
                 return self._json(401, {"error": "unauthorized store key"})
             if method == "GET" and path == "/internal/ping":
                 ok = ctx.store.ping()
                 return self._json(200 if ok else 503, {"ok": ok})
+            if method == "GET" and path == "/internal/export":
+                return self._json(200, ctx.store.export_all())
+            if method == "POST" and path == "/internal/import":
+                return self._json(200, ctx.store.import_all(self._read_json()))
+            if method == "GET" and path == "/internal/counts":
+                return self._json(200, ctx.store.counts())
             if method == "POST" and path == "/internal/signup":
                 b = self._read_json()
                 return self._json(201, ctx.store.signup(b.get("customer"), b.get("password"), b.get("username")))
@@ -202,8 +212,19 @@ def make_handler(ctx):
                 ok = ctx.store.ping()
                 return self._json(
                     200 if ok else 503,
-                    {"status": "ok" if ok else "degraded", "app": "cloudnotes", "version": ctx.version, "replica": ctx.replica},
+                    {"status": "ok" if ok else "degraded", "app": "cloudnotes", "version": ctx.version,
+                     "replica": ctx.replica, "store": "shared" if isinstance(ctx.store, RemoteStore) else "local"},
                 )
+            if path in ("/admin/export", "/admin/import", "/admin/counts"):
+                if not hmac.compare_digest(self.headers.get("X-Store-Key", ""), ctx.secret):
+                    return self._json(401, {"error": "unauthorized store key"})
+                if method == "GET" and path == "/admin/export":
+                    return self._json(200, ctx.store.export_all())
+                if method == "GET" and path == "/admin/counts":
+                    return self._json(200, ctx.store.counts())
+                if method == "POST" and path == "/admin/import":
+                    return self._json(200, ctx.store.import_all(self._read_json()))
+                return self._json(405, {"error": "method not allowed"})
             if method in ("GET", "HEAD") and path in ("/", "/index.html"):
                 claims = self._caller()
                 page = (
@@ -317,6 +338,8 @@ def create_server(bind="0.0.0.0", port=80, ctx=None):
 
 
 def main():
+    if os.environ.get("SAAS_SECRET", DEFAULT_SECRET) == DEFAULT_SECRET:
+        print("warning: SAAS_SECRET is not set; tokens are signed with the public development key", flush=True)
     bind = os.environ.get("BIND", "0.0.0.0")
     port = int(os.environ.get("PORT", "80"))
     srv, ctx = create_server(bind=bind, port=port)

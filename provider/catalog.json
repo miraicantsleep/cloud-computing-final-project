@@ -53,7 +53,7 @@
   "container_service": {
     "host_image": "alpine",
     "host_flavor": "container-host",
-    "max_hosts": 4,
+    "max_hosts": 6,
     "reserve_mb": 256,
     "host_ports": "20000-20999",
     "port": 8091,
