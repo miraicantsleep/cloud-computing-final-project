@@ -3,82 +3,79 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CloudNotes SaaS</title>
+  <title>Note App</title>
   <style>
-    :root { --bg:#f5f7fb; --card:#fff; --ink:#172030; --muted:#5c667a; --line:#dce3ef; --pri:#1f6feb; --danger:#cf222e; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--ink); }
-    header { background: #0f172a; color: #fff; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-    header h1 { margin: 0; font-size: 18px; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-    .badge { background: rgba(255,255,255,.14); padding: 4px 10px; border-radius: 999px; }
-    main { max-width: 860px; margin: 24px auto; padding: 0 16px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-    .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; box-shadow: 0 1px 3px rgba(15,23,42,.04); }
-    h2 { margin: 0 0 12px; font-size: 16px; }
-    label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
-    input, textarea { width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 7px; font: inherit; }
-    textarea { min-height: 84px; resize: vertical; }
-    button { margin-top: 12px; padding: 9px 14px; border: 0; border-radius: 7px; background: var(--pri); color: #fff; font-weight: 600; cursor: pointer; }
-    button.sec { background: #e2e8f0; color: var(--ink); }
-    button.del { background: var(--danger); }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .note { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
-    .note small { color: var(--muted); }
-    .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 14px; font-size: 14px; display: none; }
-    .msg.err { display: block; background: #ffebe9; color: #82071e; border: 1px solid #ffcecb; }
-    .msg.ok { display: block; background: #dafbe1; color: #116329; border: 1px solid #aceebb; }
+    body { margin: 0; font-family: sans-serif; background: #fff; color: #222; line-height: 1.4; }
+    header { border-bottom: 1px solid #ccc; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; background: #f7f7f7; }
+    header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    .meta { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: #555; }
+    main { max-width: 780px; margin: 20px auto; padding: 0 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    .box { border: 1px solid #ccc; padding: 14px; background: #fff; }
+    h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+    label { display: block; font-size: 12px; color: #444; margin: 8px 0 3px; }
+    input, textarea { width: 100%; padding: 6px 8px; border: 1px solid #bbb; font: inherit; font-size: 13px; }
+    textarea { min-height: 80px; resize: vertical; }
+    button { margin-top: 10px; padding: 6px 12px; border: 1px solid #999; background: #eee; color: #222; font: inherit; font-size: 13px; cursor: pointer; }
+    button:hover { background: #e2e2e2; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .note { border-top: 1px solid #ddd; padding-top: 10px; margin-top: 10px; }
+    .note small { color: #666; font-size: 11px; }
+    .msg { padding: 8px 10px; margin-bottom: 12px; font-size: 13px; border: 1px solid #ccc; display: none; }
+    .msg.err { display: block; background: #f9ecec; border-color: #d4a5a5; color: #700; }
+    .msg.ok { display: block; background: #eef6ee; border-color: #a8c9a8; color: #164b16; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <header>
-    <h1>CloudNotes — Multi-Tenant SaaS</h1>
-    <div class="badges">
-      <span class="badge">Version: <strong id="ver">__APP_VERSION__</strong></span>
-      <span class="badge">Replica: <strong id="rep">__REPLICA__</strong></span>
-      <span class="badge hidden" id="cust-badge">Customer: <strong id="cust-name"></strong></span>
+    <h1>Note App</h1>
+    <div class="meta">
+      <span>Version: <strong id="ver">__APP_VERSION__</strong></span>
+      <span>Replica: <strong id="rep">__REPLICA__</strong></span>
+      <span class="hidden" id="cust-badge">Customer: <strong id="cust-name"></strong></span>
     </div>
   </header>
   <main>
     <div id="msg" class="msg"></div>
 
     <section id="auth-view" class="grid">
-      <div class="card">
-        <h2>Customer Sign In</h2>
-        <label>Customer Workspace (lowercase, e.g. acme)</label>
+      <div class="box">
+        <h2>Sign In</h2>
+        <label>Customer (lowercase, e.g. acme)</label>
         <input id="in-cust" autocomplete="username" placeholder="acme">
         <label>Password</label>
-        <input id="in-pass" type="password" autocomplete="current-password" placeholder="••••••">
+        <input id="in-pass" type="password" autocomplete="current-password">
         <button onclick="doAuth('login')">Sign In</button>
       </div>
-      <div class="card">
-        <h2>New Customer Sign Up</h2>
-        <label>Customer Workspace (2–32 chars: a-z, 0-9, ., _, -)</label>
+      <div class="box">
+        <h2>Sign Up</h2>
+        <label>Customer (2-32 chars: a-z, 0-9, ., _, -)</label>
         <input id="up-cust" placeholder="beta">
         <label>Password (min 6 chars)</label>
-        <input id="up-pass" type="password" placeholder="••••••">
-        <button onclick="doAuth('signup')">Create Workspace</button>
+        <input id="up-pass" type="password">
+        <button onclick="doAuth('signup')">Create Account</button>
       </div>
     </section>
 
     <section id="app-view" class="hidden">
-      <div class="card" style="margin-bottom:16px">
+      <div class="box" style="margin-bottom:14px">
         <div class="row">
           <div>
             <h2 style="margin:0">New Note</h2>
-            <small id="stats" style="color:var(--muted)"></small>
+            <small id="stats" style="color:#666"></small>
           </div>
-          <button class="sec" style="margin:0" onclick="doLogout()">Sign Out</button>
+          <button style="margin:0" onclick="doLogout()">Sign Out</button>
         </div>
         <label>Title</label>
-        <input id="n-title" placeholder="Meeting summary">
+        <input id="n-title" placeholder="Title">
         <label>Body</label>
-        <textarea id="n-body" placeholder="Private notes for this customer workspace only..."></textarea>
-        <button onclick="saveNote()">Save Note</button>
+        <textarea id="n-body" placeholder="Write a note..."></textarea>
+        <button onclick="saveNote()">Save</button>
       </div>
-      <div class="card">
-        <h2>My Workspace Notes</h2>
+      <div class="box">
+        <h2>Notes</h2>
         <div id="notes-list"></div>
       </div>
     </section>
@@ -149,8 +146,8 @@
     async function loadNotes() {
       const data = await api('/api/notes');
       const box = document.getElementById('notes-list');
-      document.getElementById('stats').textContent = data.notes.length + ' isolated note(s)';
-      if (!data.notes.length) { box.innerHTML = '<p style="color:var(--muted)">No notes yet.</p>'; return; }
+      document.getElementById('stats').textContent = data.notes.length + ' note(s)';
+      if (!data.notes.length) { box.innerHTML = '<p style="color:#666">No notes yet.</p>'; return; }
       box.innerHTML = '';
       for (const n of data.notes) {
         const div = document.createElement('div');
@@ -161,10 +158,10 @@
         strong.textContent = n.title;
         const btns = document.createElement('div');
         const eb = document.createElement('button');
-        eb.className = 'sec'; eb.style.margin = '0 6px 0 0'; eb.textContent = 'Edit';
+        eb.style.margin = '0 6px 0 0'; eb.textContent = 'Edit';
         eb.onclick = () => startEdit(n.id, n.title, n.body);
         const db = document.createElement('button');
-        db.className = 'del'; db.style.margin = '0'; db.textContent = 'Delete';
+        db.style.margin = '0'; db.textContent = 'Delete';
         db.onclick = () => removeNote(n.id);
         btns.append(eb, db);
         row.append(strong, btns);

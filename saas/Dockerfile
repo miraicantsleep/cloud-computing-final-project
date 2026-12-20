@@ -8,6 +8,8 @@ ENV APP_VERSION=$APP_VERSION \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+RUN pip install --no-cache-dir pg8000==1.31.8
+
 COPY app.py store.py ui.html ./
 
 EXPOSE 80

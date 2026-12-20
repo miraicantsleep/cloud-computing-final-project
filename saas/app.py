@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""CloudNotes: multi-tenant Notes SaaS for vdc-cluster PaaS.
+"""Note App: multi-tenant notes SaaS for vdc-cluster PaaS.
 
 Environment variables:
-    PORT            listen port (default 80)
-    BIND            listen address (default 0.0.0.0)
-    APP_VERSION     version label shown on /health and UI (default dev)
-    SAAS_SECRET     HMAC signing key & internal store key
-    SAAS_DB_PATH    SQLite file path (default /tmp/cloudnotes.db)
-    SAAS_STORE_URL  shared store URL; set it on every app replica so they all read one copy of the
-                    data (without it each replica keeps its own SQLite file: fine for one local copy only)
-    SAAS_ROLE       'app' (default) or 'store' (internal storage server that owns the SQLite file)
+    PORT              listen port (default 80)
+    BIND              listen address (default 0.0.0.0)
+    APP_VERSION       version label shown on /health and UI (default dev)
+    SAAS_SECRET       HMAC signing key & internal store key
+    SAAS_DATABASE_URL PostgreSQL connection string (e.g. Supabase); also checks DATABASE_URL.
+                      When set, every replica connects directly to the shared PostgreSQL DB.
+    SAAS_DB_SCHEMA    PostgreSQL schema name (default public; e.g. staging for staging env)
+    SAAS_DB_PATH      local SQLite fallback path (default /tmp/noteapp.db)
+    SAAS_STORE_URL    legacy HTTP shared store URL (used if SAAS_DATABASE_URL is not set)
+    SAAS_STORE_URL_2  optional second legacy store URL
+    SAAS_PEER_URL     (store role) peer store URL for bootstrap
+    SAAS_ROLE         'app' (default) or 'store'
 
 Backups: GET /admin/export and POST /admin/import on the app (header X-Store-Key: SAAS_SECRET) copy the
 whole store; saas/deploy.py backup / restore use them through the app's campus URL.
@@ -22,6 +26,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 from http.cookies import SimpleCookie
@@ -32,14 +37,16 @@ sys.path.insert(0, HERE)
 
 from store import (  # noqa: E402
     ConflictError,
+    PostgresStore,
     RemoteStore,
+    ReplicatedStore,
     SQLiteStore,
     StoreUnavailableError,
     ValidationError,
     normalize_customer,
 )
 
-DEFAULT_SECRET = "cloudnotes-dev-secret-change-in-prod"
+DEFAULT_SECRET = "noteapp-dev-secret-change-in-prod"
 TOKEN_TTL_SECONDS = 8 * 3600
 
 
@@ -80,12 +87,23 @@ def verify_token(token, secret):
     return claims
 
 
-def build_store(db_path=None, store_url=None, secret=None):
+def build_store(db_path=None, store_url=None, secret=None, database_url=None, db_schema=None):
+    dsn = database_url if database_url is not None else (
+        os.environ.get("SAAS_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+    ).strip()
+    if dsn:
+        schema = db_schema if db_schema is not None else os.environ.get("SAAS_DB_SCHEMA", "public")
+        return PostgresStore(dsn, schema=schema)
     url = store_url if store_url is not None else os.environ.get("SAAS_STORE_URL", "").strip()
     key = secret if secret is not None else os.environ.get("SAAS_SECRET", DEFAULT_SECRET)
-    if url:
-        return RemoteStore(url, key)
-    return SQLiteStore(db_path or os.environ.get("SAAS_DB_PATH", "/tmp/cloudnotes.db"))
+    urls = [u.strip() for u in url.split(",") if u.strip()]
+    if store_url is None and os.environ.get("SAAS_STORE_URL_2", "").strip():
+        urls.append(os.environ["SAAS_STORE_URL_2"].strip())
+    if len(urls) > 1:
+        return ReplicatedStore([RemoteStore(u, key) for u in urls])
+    if urls:
+        return RemoteStore(urls[0], key)
+    return SQLiteStore(db_path or os.environ.get("SAAS_DB_PATH", "/tmp/noteapp.db"))
 
 
 def load_ui_html():
@@ -105,7 +123,7 @@ class AppContext:
 
 def make_handler(ctx):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "CloudNotes/1.0"
+        server_version = "NoteApp/1.0"
 
         def log_message(self, fmt, *args):
             pass
@@ -171,7 +189,8 @@ def make_handler(ctx):
             if not hmac.compare_digest(self.headers.get("X-Store-Key", ""), ctx.secret):
                 return self._json(401, {"error": "unauthorized store key"})
             if method == "GET" and path == "/internal/ping":
-                ok = ctx.store.ping()
+                # not ready while copying from the peer: the app then reads from the complete copy
+                ok = ctx.store.ping() and getattr(ctx, "ready", True)
                 return self._json(200 if ok else 503, {"ok": ok})
             if method == "GET" and path == "/internal/export":
                 return self._json(200, ctx.store.export_all())
@@ -181,7 +200,9 @@ def make_handler(ctx):
                 return self._json(200, ctx.store.counts())
             if method == "POST" and path == "/internal/signup":
                 b = self._read_json()
-                return self._json(201, ctx.store.signup(b.get("customer"), b.get("password"), b.get("username")))
+                return self._json(201, ctx.store.signup(b.get("customer"), b.get("password"), b.get("username"),
+                                                        password_hash=b.get("password_hash"),
+                                                        created_at=b.get("created_at")))
             if method == "POST" and path == "/internal/authenticate":
                 b = self._read_json()
                 acc = ctx.store.authenticate(b.get("customer"), b.get("password"))
@@ -191,7 +212,8 @@ def make_handler(ctx):
                     return self._json(200, ctx.store.list_notes(query.get("customer")))
                 if method == "POST":
                     b = self._read_json()
-                    return self._json(201, ctx.store.create_note(b.get("customer"), b.get("title"), b.get("body", "")))
+                    return self._json(201, ctx.store.create_note(b.get("customer"), b.get("title"), b.get("body", ""),
+                                                                 note_id=b.get("id"), now=b.get("now")))
             if path.startswith("/internal/notes/"):
                 note_id = urllib.parse.unquote(path[len("/internal/notes/"):])
                 cust = query.get("customer")
@@ -200,21 +222,65 @@ def make_handler(ctx):
                     return self._json(200 if note else 404, note or {"error": "not found"})
                 if method == "PUT":
                     b = self._read_json()
-                    note = ctx.store.update_note(cust, note_id, b.get("title"), b.get("body", ""))
+                    note = ctx.store.update_note(cust, note_id, b.get("title"), b.get("body", ""), now=b.get("now"))
                     return self._json(200 if note else 404, note or {"error": "not found"})
                 if method == "DELETE":
                     ok = ctx.store.delete_note(cust, note_id)
                     return self._json(200 if ok else 404, {"deleted": ok} if ok else {"error": "not found"})
             return self._json(404, {"error": "not found"})
 
+        def _auth_response(self, acc, status=200):
+            tok = sign_token(acc["customer"], acc["username"], ctx.secret)
+            cookie = f"saas_token={tok}; Path=/; HttpOnly; SameSite=Lax"
+            return self._json(
+                status,
+                {"customer": acc["customer"], "username": acc["username"], "token": tok},
+                customer=acc["customer"],
+                extra_headers=[("Set-Cookie", cookie)],
+            )
+
+        def _handle_health(self):
+            if isinstance(ctx.store, ReplicatedStore):
+                up = ctx.store.healthy()
+                ok, kind, db_kind, copies = up > 0, "shared", "replicated", f"{up}/{len(ctx.store.stores)}"
+            elif isinstance(ctx.store, PostgresStore):
+                ok, kind, db_kind, copies = ctx.store.ping(), "shared", "postgres", None
+            elif isinstance(ctx.store, RemoteStore):
+                ok, kind, db_kind, copies = ctx.store.ping(), "shared", "remote", None
+            else:
+                ok, kind, db_kind, copies = ctx.store.ping(), "local", "sqlite", None
+            body = {
+                "status": "ok" if ok else "degraded",
+                "app": "noteapp",
+                "version": ctx.version,
+                "replica": ctx.replica,
+                "store": kind,
+                "db": db_kind,
+            }
+            if copies:
+                body["store_copies"] = copies
+            return self._json(200 if ok else 503, body)
+
+        def _handle_note_item(self, method, path, cust):
+            note_id = urllib.parse.unquote(path[len("/api/notes/"):])
+            if not note_id or "/" in note_id:
+                return self._json(404, {"error": "not found"}, customer=cust)
+            if method == "GET":
+                note = ctx.store.get_note(cust, note_id)
+                return self._json(200 if note else 404, note or {"error": "note not found"}, customer=cust)
+            if method == "PUT":
+                b = self._read_json()
+                note = ctx.store.update_note(cust, note_id, b.get("title"), b.get("body", ""))
+                return self._json(200 if note else 404, note or {"error": "note not found"}, customer=cust)
+            if method == "DELETE":
+                deleted = ctx.store.delete_note(cust, note_id)
+                payload = {"deleted": True} if deleted else {"error": "note not found"}
+                return self._json(200 if deleted else 404, payload, customer=cust)
+            return self._json(404, {"error": "not found"}, customer=cust)
+
         def _handle_app_route(self, method, path):
             if method in ("GET", "HEAD") and path == "/health":
-                ok = ctx.store.ping()
-                return self._json(
-                    200 if ok else 503,
-                    {"status": "ok" if ok else "degraded", "app": "cloudnotes", "version": ctx.version,
-                     "replica": ctx.replica, "store": "shared" if isinstance(ctx.store, RemoteStore) else "local"},
-                )
+                return self._handle_health()
             if path in ("/admin/export", "/admin/import", "/admin/counts"):
                 if not hmac.compare_digest(self.headers.get("X-Store-Key", ""), ctx.secret):
                     return self._json(401, {"error": "unauthorized store key"})
@@ -241,27 +307,13 @@ def make_handler(ctx):
             if method == "POST" and path == "/api/signup":
                 b = self._read_json()
                 acc = ctx.store.signup(b.get("customer"), b.get("password"), b.get("username"))
-                tok = sign_token(acc["customer"], acc["username"], ctx.secret)
-                cookie = f"saas_token={tok}; Path=/; HttpOnly; SameSite=Lax"
-                return self._json(
-                    201,
-                    {"customer": acc["customer"], "username": acc["username"], "token": tok},
-                    customer=acc["customer"],
-                    extra_headers=[("Set-Cookie", cookie)],
-                )
+                return self._auth_response(acc, status=201)
             if method == "POST" and path == "/api/login":
                 b = self._read_json()
                 acc = ctx.store.authenticate(b.get("customer"), b.get("password"))
                 if not acc:
                     return self._json(401, {"error": "invalid customer or password"})
-                tok = sign_token(acc["customer"], acc["username"], ctx.secret)
-                cookie = f"saas_token={tok}; Path=/; HttpOnly; SameSite=Lax"
-                return self._json(
-                    200,
-                    {"customer": acc["customer"], "username": acc["username"], "token": tok},
-                    customer=acc["customer"],
-                    extra_headers=[("Set-Cookie", cookie)],
-                )
+                return self._auth_response(acc, status=200)
             if method == "POST" and path == "/api/logout":
                 return self._json(
                     200,
@@ -290,19 +342,7 @@ def make_handler(ctx):
                     note = ctx.store.create_note(cust, b.get("title"), b.get("body", ""))
                     return self._json(201, note, customer=cust)
             if path.startswith("/api/notes/"):
-                note_id = urllib.parse.unquote(path[len("/api/notes/"):])
-                if not note_id or "/" in note_id:
-                    return self._json(404, {"error": "not found"}, customer=cust)
-                if method == "GET":
-                    note = ctx.store.get_note(cust, note_id)
-                    return self._json(200 if note else 404, note or {"error": "note not found"}, customer=cust)
-                if method == "PUT":
-                    b = self._read_json()
-                    note = ctx.store.update_note(cust, note_id, b.get("title"), b.get("body", ""))
-                    return self._json(200 if note else 404, note or {"error": "note not found"}, customer=cust)
-                if method == "DELETE":
-                    deleted = ctx.store.delete_note(cust, note_id)
-                    return self._json(200 if deleted else 404, {"deleted": True} if deleted else {"error": "note not found"}, customer=cust)
+                return self._handle_note_item(method, path, cust)
 
             return self._json(404, {"error": "not found"}, customer=cust)
 
@@ -337,13 +377,48 @@ def create_server(bind="0.0.0.0", port=80, ctx=None):
     return ThreadingHTTPServer((bind, port), make_handler(ctx)), ctx
 
 
+def bootstrap_from_peer(store, peer_url, secret, wait_s=600, interval=5, ctx=None):
+    """Store role: an empty store (new, or recreated after its laptop was lost) copies every row from
+    the other copy, so the two copies hold the same data again. Rows written meanwhile are kept.
+    While it copies, the store reports not ready (ctx.ready False) so the app reads from its peer."""
+    if ctx is not None:
+        ctx.ready = False
+    try:
+        c = store.counts()
+        if c["customers"] or c["notes"]:
+            print(f"store: {c['customers']} customers, {c['notes']} notes here; no bootstrap", flush=True)
+            return
+        peer = RemoteStore(peer_url, secret)
+        deadline = time.time() + wait_s
+        while True:
+            try:
+                added = store.import_all(peer.export_all())
+                print(f"store: copied from peer {peer_url}: {added}", flush=True)
+                return
+            except StoreUnavailableError as e:
+                if time.time() > deadline:
+                    print(f"store: peer {peer_url} never answered ({e}); starting empty", flush=True)
+                    return
+                time.sleep(interval)
+    except Exception as e:  # never stop the store over a failed bootstrap
+        print(f"store: bootstrap failed: {e}", flush=True)
+    finally:
+        if ctx is not None:
+            ctx.ready = True
+
+
 def main():
     if os.environ.get("SAAS_SECRET", DEFAULT_SECRET) == DEFAULT_SECRET:
         print("warning: SAAS_SECRET is not set; tokens are signed with the public development key", flush=True)
     bind = os.environ.get("BIND", "0.0.0.0")
     port = int(os.environ.get("PORT", "80"))
     srv, ctx = create_server(bind=bind, port=port)
-    print(f"cloudnotes ({ctx.role}) listening on http://{bind}:{port} version={ctx.version} replica={ctx.replica}", flush=True)
+    peer = os.environ.get("SAAS_PEER_URL", "").strip()
+    if ctx.role == "store" and peer:
+        ctx.ready = False                 # before the first request: an empty copy never answers as ready
+        threading.Thread(target=bootstrap_from_peer, args=(ctx.store, peer, ctx.secret),
+                         kwargs={"ctx": ctx}, daemon=True).start()
+    print(f"noteapp ({ctx.role}) listening on http://{bind}:{port} version={ctx.version} replica={ctx.replica}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

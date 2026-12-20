@@ -59,6 +59,23 @@ class ScalerState:
     down_streak: int = 0
     last_scale_up: float = -1e18
     last_scale_down: float = -1e18
+    last_request: float = 0.0            # newest router request seen at the previous poll
+
+
+def router_rps(state, timestamps, window):
+    """Requests per second over the `window` ending at the newest router request.
+
+    The window is anchored to the router's own clock (its newest request) rather than this PC's, so
+    a campus PC whose clock is off by more than the window (seen: 15 s, NTP off) still measures the
+    real rate. No request newer than at the previous poll means no traffic: 0.
+    """
+    if not timestamps:
+        return 0.0
+    newest = max(timestamps)
+    if newest <= state.last_request:
+        return 0.0
+    state.last_request = newest
+    return compute_rps(timestamps, newest + 1e-6, window)
 
 
 def decide_action(
@@ -77,6 +94,12 @@ def decide_action(
     cooldown_down=30.0,
 ):
     """Decide target replica count using hysteresis, consecutive streaks, and cooldowns."""
+    if current_replicas < min_replicas and (now - state.last_scale_up) >= cooldown_up:
+        state.last_scale_up = now
+        state.up_streak = 0
+        state.down_streak = 0
+        return min(max_replicas, min_replicas), "scale_up"
+
     if rps > scale_up_rps:
         state.up_streak += 1
         state.down_streak = 0
@@ -154,7 +177,7 @@ def step_once(
 
     log_text = fetch_router_logs(vdc, app)
     timestamps = parse_paas_timestamps(log_text)
-    rps = compute_rps(timestamps, now, window)
+    rps = router_rps(state, timestamps, window)
 
     target, decision = decide_action(
         state,

@@ -1,12 +1,12 @@
-# PaaS Usage Guide
+# Platform as a Service (PaaS) Guide
 
-How to deploy the PaaS server, use the CLI / HTTP API, and run the infrastructure pipeline.
+How to provision the PaaS control plane, deploy and manage applications via CLI or HTTP API, configure CI/CD pipelines, and run request-rate autoscaling.
 
 ---
 
-## 1. Set Up the PaaS Server (IaC)
+## 1. Provisioning the PaaS Control Plane (IaC)
 
-Run this from the campus PC (`vdc-campus`) or controller machine to provision the `paasctrl` VM, start the `vdc-paas` service, and book its campus port:
+Run this from `<campus-pc>` (`petruk`, outside the cluster) to provision the `paasctrl` VM, start the `vdc-paas` service, and book its campus port:
 
 ```bash
 # One-time: install the required Ansible collection
@@ -28,7 +28,7 @@ Or run each step manually:
 ```bash
 python3 "$IAC_LAB/vdc.py" plan  -f paas/iac/tenant.yaml
 python3 "$IAC_LAB/vdc.py" apply -f paas/iac/tenant.yaml -y
-python3 "$IAC_LAB/inventory.py" paas/iac/hosts.yml
+bash paas/iac/make_inventory.sh paas/iac/hosts.yml
 ansible-playbook -i paas/iac/hosts.yml paas/iac/site.yml
 ```
 
@@ -40,7 +40,7 @@ VDC_API=http://<lab-pc>:36100 VDC_USER=<user> VDC_PASS='<pass>' PAAS_TOKEN='<tok
 
 ---
 
-## 2. Use the CLI (`paas/paas.py`)
+## 2. Command-Line Interface (`paas/paas.py`)
 
 Point the CLI at the PaaS server:
 ```bash
@@ -85,11 +85,11 @@ App names must be lowercase letters and digits only, starting with a letter, max
 
 ---
 
-## 3. Use the HTTP API (`curl`)
+## 3. HTTP API Reference
 
 All endpoints except `GET /health` require `Authorization: Bearer <PAAS_TOKEN>` (when `PAAS_TOKEN` is set).
 
-| Method & Path | Body / Query | Action |
+| Endpoint | Request Payload / Query | Description |
 |---|---|---|
 | `GET /health` | — | Health check |
 | `GET /apps` | — | List apps and campus URLs |
@@ -111,7 +111,7 @@ curl -X POST "$PAAS_URL/apps/myapp/deploy" \
 
 ---
 
-## 4. Self-Hosted Runner & CI/CD Pipelines
+## 4. CI/CD Pipelines & Self-Hosted Runner
 
 Both pipelines run on a self-hosted GitHub Actions runner (`[self-hosted, vdc]`) on `<campus-pc>` (outside the cluster, so pulling a spoke laptop never interrupts CI/CD).
 
@@ -135,6 +135,41 @@ Workflow: [../.github/workflows/infra.yml](../.github/workflows/infra.yml) (mirr
 * **Push to `main` (or `workflow_dispatch`):** runs `vdc.py apply`, `ansible-playbook site.yml`, and enforces idempotence (`vdc.py plan` shows no pending changes and a second Ansible run reports `changed=0`).
 
 ### Application Pipeline (SaaS)
-Workflow: [../.github/workflows/saas.yml](../.github/workflows/saas.yml) — runs lint/unit tests, builds and pushes `ghcr.io/<owner>/cloudnotes-saas:<sha>`, deploys to `saasstaging` with multi-tenant isolation smoke tests, and rolls out `saas` with automatic rollback on smoke failure.
+Workflow: [../.github/workflows/saas.yml](../.github/workflows/saas.yml) — runs lint/unit tests, builds and pushes `ghcr.io/<owner>/cloudnotes-saas:<sha>` (*Note App*), deploys to `saasstaging` (`--db-schema staging`) with multi-tenant isolation smoke tests, and rolls out `saas` (`--db-schema public`) with automatic rollback on smoke failure.
 
-For auto-scaling and load testing, see [README-router-scaling.md](README-router-scaling.md).
+---
+
+## 5. Routing, Autoscaling & Host-Loss Recovery
+
+Each public app gets an NGINX router (`<app>-router`) with passive upstream failover, `/_router_health`, and the metering log format (`paas <msec> <status> <customer>`) read by `provider/meter/app_usage.py`. Replicas default to `400 MB` RAM so `vdc-containers` + `spreadok` place replicas across separate container hosts and laptops.
+
+```bash
+# Run the RPS autoscaler with auto-healing and min_replicas recovery (from <campus-pc>)
+# Uses VDC_API, VDC_USER (paas tenant user, e.g. paasadmin), and VDC_PASS
+VDC_API=http://<lab-pc>:36100 VDC_USER=paasadmin VDC_PASS='<paas-password>' \
+  python3 paas/autoscaler.py saas \
+  --min-replicas 2 --max-replicas 3 \
+  --scale-up-rps 8 --scale-down-rps 1 \
+  --window 10 --interval 5 \
+  --up-checks 1 --down-checks 2 \
+  --cooldown-up 5 --cooldown-down 10 \
+  --heal --csv /tmp/scaling.csv
+
+# Plot a two-panel SVG graph (RPS + replicas/hosts) from the CSV
+python3 paas/plot_scaling.py /tmp/scaling.csv -o evidence/graphs/d4-scaling-petruk.svg
+```
+
+*(Known kit finding: `vdc-host`'s `exec` helper rejects multi-token commands; per Rule 1 the kit is not patched, and `ensure_router()` falls back cleanly to recreating the router on the same campus port.)*
+
+---
+
+## 6. Testing & Verification
+
+```bash
+# Unit tests (no cluster required)
+python3 -m unittest discover -s paas -p "test_*.py" -v
+
+# Live D3 CLI & HTTP API verification from <campus-pc>
+PAAS_URL=http://<lab-pc>:47001 PAAS_TOKEN='<token>' \
+  python3 paas/tests/verify_paas_d3.py --mask-host
+```

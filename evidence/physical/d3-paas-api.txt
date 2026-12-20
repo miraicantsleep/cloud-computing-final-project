@@ -1,6 +1,0 @@
-# d3-paas-api — 2026-12-19 11:43 UTC, run from <campus-pc>
-
-$ curl -s http://<lab-pc>:47001/apps            # no token
-{"detail": "missing Bearer token"}  (HTTP 401)
-$ curl -s -H "Authorization: Bearer <PAAS_TOKEN>" http://<lab-pc>:47001/apps
-{"apps": []}  (HTTP 200)

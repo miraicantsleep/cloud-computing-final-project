@@ -33,6 +33,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -42,22 +43,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "provider"))
 from router import (  # noqa: E402
-    LOG_FORMAT,
-    ROUTER_IMAGE,
-    ROUTER_MEM_MB,
-    ROUTER_PORT,
-    ROUTER_START,
     app_address,
     campus_address,
     ensure_router,
     find_campus_port,
     internal_address,
     is_public,
-    nginx_conf,
     release_campus_port,
     reload_router,
     router_name,
-    router_spec,
 )
 from vdc_client import ApiError, Vdc  # noqa: E402  the cloud's API client
 
@@ -67,6 +61,126 @@ DEMO_IMAGE = "python:3-alpine"
 DEMO_PORT = 8080
 # > half of container-host usable memory (1024 - 256 = 768 MB) so replicas spread across hosts
 REPLICA_MEM_MB = int(os.environ.get("PAAS_REPLICA_MEM_MB", "400"))
+PENDING = ("creating", "deleting")       # the service answers 409 "wait for its job" on these
+SETTLE_SECONDS = int(os.environ.get("PAAS_SETTLE_SECONDS", "240"))
+# where the CLI (direct mode) and server.py keep each app's spec; None = in memory only (tests, library use)
+SPEC_FILE = None
+
+
+# ------------------------------------------------------------------- app specs (desired state)
+class SpecStore:
+    """What every app should look like: image, command, port, env, memory, replica count, internal or
+    public, and its campus port. deploy, scale, env and delete write it; heal reads it. The container
+    list alone is not enough: after a laptop pull a half-finished heal can leave an app with no
+    container records at all (drill 5: "no app saas"), or a router whose campus port went with its host.
+
+    One JSON file, rewritten atomically; with no path it lives in memory (one per client object)."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self._mem = {}
+
+    def all(self):
+        if not self.path:
+            return {k: dict(v) for k, v in self._mem.items()}
+        try:
+            with open(self.path) as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def get(self, app):
+        return self.all().get(app)
+
+    def _write(self, data):
+        if not self.path:
+            self._mem = data
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), mode=0o700, exist_ok=True)
+        tmp = self.path + ".tmp"
+        # app env holds secrets (SAAS_SECRET): owner only, like /etc/vdc-paas.env
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, self.path)
+
+    _lock = threading.Lock()                 # server.py handles requests in threads
+
+    def put(self, app, spec):
+        with self._lock:
+            data = self.all()
+            data[app] = spec
+            self._write(data)
+
+    def drop(self, app):
+        with self._lock:
+            data = self.all()
+            if data.pop(app, None) is not None:
+                self._write(data)
+
+
+def specs(vdc):
+    """the spec store for this client: the SPEC_FILE when set, else one in memory on the client object"""
+    if SPEC_FILE:
+        return SpecStore(SPEC_FILE)
+    store = getattr(vdc, "_paas_specs", None)
+    if store is None:
+        store = SpecStore()
+        try:
+            vdc._paas_specs = store
+        except AttributeError:
+            pass
+    return store
+
+
+def remember(vdc, app, parts=None, replicas=None, ports=None):
+    """Write APP's spec from its live containers. The replica count is kept unless given (a half-healed
+    app must not shrink its spec); the campus port is kept when the router (or its port) is gone."""
+    parts = parts if parts is not None else app_containers(vdc, app)
+    reps = parts["replicas"]
+    if not reps:
+        return None
+    store = specs(vdc)
+    old = store.get(app) or {}
+    alive = [c for c in reps.values() if c.get("status") not in ("error",) + PENDING]
+    t = alive[0] if alive else reps[min(reps)]
+    env = dict(t.get("env") or {})
+    internal = env.get("PAAS_INTERNAL") == "1"
+    router = parts["router"]
+    campus_port = old.get("campus_port")
+    if router and not internal and is_public(router):
+        p = find_campus_port(vdc, router, ports)
+        if p:
+            campus_port = p.get("campus_port")
+    spec = {
+        "image": t.get("image"),
+        "command": t.get("command") or None,
+        "port": ((t.get("ports") or [{}])[0]).get("port"),
+        "env": env,
+        "mem_mb": t.get("mem_mb") or REPLICA_MEM_MB,
+        "replicas": int(replicas or old.get("replicas") or max(reps)),
+        "internal": internal,
+        "public": (is_public(router) if router else old.get("public", True)) and not internal,
+        "campus_port": campus_port,
+    }
+    if spec["port"] is None:
+        spec["port"] = old.get("port")
+    store.put(app, spec)
+    return spec
+
+
+def settle(vdc, timeout=None, interval=5):
+    """The container list once no PaaS container is still being created or deleted (or after timeout).
+    Acting earlier fails with 409 "<name> is creating: wait for its job" (drill 5, heals #1 and #4-#7)."""
+    timeout = SETTLE_SECONDS if timeout is None else timeout
+    deadline = time.time() + timeout
+    while True:
+        listing = vdc.containers("GET", "?state=true")
+        pending = [c["name"] for c in listing if parse_container_name(c["name"]) and c.get("status") in PENDING]
+        if not pending or time.time() >= deadline:
+            return listing
+        print(f"heal: waiting for {', '.join(sorted(pending))} (job still running)", file=sys.stderr)
+        time.sleep(interval)
 
 
 def parse_container_name(name):
@@ -114,6 +228,8 @@ def _group_apps(listing):
     out = {}
     for c in listing:
         parsed = parse_container_name(c["name"])
+        if parsed and c.get("status") == "error" and not c.get("host"):
+            continue    # a failed create (no host, no address): not part of the app; heal deletes it
         if parsed:
             app, which = parsed
             parts = out.setdefault(app, no_containers())
@@ -135,7 +251,11 @@ def app_containers(vdc, app, state=False):
 
 
 def upstream(container):
-    return f"{container['address']}:{container['ports'][0]['host_port']}"
+    """<host address>:<host port> of a replica, None while it is still being created"""
+    ports = container.get("ports") or [{}]
+    if not container.get("address") or not ports[0].get("host_port"):
+        return None
+    return f"{container['address']}:{ports[0]['host_port']}"
 
 
 def create_all(vdc, specs):
@@ -157,10 +277,11 @@ def delete_all(vdc, names):
 
 
 def scale_down_empty_hosts(vdc):
-    """Delete ready container hosts that have no containers or stacks."""
+    """Delete empty container hosts: ready ones, and ones left in error by a failed create (they count
+    against the service's --max-hosts limit although no VM runs)."""
     deleted = []
     for h in vdc.containers("GET", "/hosts"):
-        if h.get("status") != "ready" or h.get("containers") or h.get("stacks"):
+        if h.get("status") not in ("ready", "error") or h.get("containers") or h.get("stacks"):
             continue
         name = h["name"]
         try:
@@ -174,10 +295,13 @@ def scale_down_empty_hosts(vdc):
 
 
 def start_router(vdc, app, numbers, public=None, campus_port=None):
-    replicas = app_containers(vdc, app)["replicas"]
-    missing = [n for n in numbers if n not in replicas or not replicas[n].get("address")]
+    parts = app_containers(vdc, app)
+    replicas = parts["replicas"]
+    missing = [n for n in numbers if n not in replicas or not upstream(replicas[n])]
     if missing:
         raise AppError(f"replicas {missing} have no address yet")
+    if is_routerless(parts):
+        return app_internal_address(parts)
     address, _ = ensure_router(vdc, app, [upstream(replicas[n]) for n in numbers],
                                public=public, campus_port=campus_port)
     return address
@@ -232,21 +356,70 @@ def _rolling_replace(vdc, app, target_numbers, image, command, port, env, mem_mb
         start_router(vdc, app, target_numbers)
         delete_all(vdc, [replica_name(app, n) for n in excess_nums])
 
-    return app_address(vdc, app_containers(vdc, app)["router"])
+    return display_address(vdc, app_containers(vdc, app))
 
 
-def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None, internal=False):
+def display_address(vdc, parts):
+    """campus address of a public app, internal address of an internal one"""
+    if is_routerless(parts):
+        return app_internal_address(parts) or "-"
+    return app_address(vdc, parts["router"])
+
+
+def _build_link_env(vdc, links, env_key, require=True, grouped=None):
+    if not links:
+        return {}
+    grouped = grouped if grouped is not None else apps(vdc)
+    env = {env_key: ",".join(f"{v}={a}" for v, a in sorted(links.items()))}
+    for var, target in links.items():
+        addr = app_internal_address(grouped.get(target, no_containers()))
+        if not addr:
+            if require:
+                raise AppError(f"link {var}={target}: no app {target} (deploy it first)")
+            continue
+        env[var] = f"http://{addr}"
+    return env
+
+
+def link_env(vdc, links):
+    """{VAR: app} -> env with PAAS_LINKS and each VAR set to http://<the app's internal address>."""
+    return _build_link_env(vdc, links, "PAAS_LINKS", require=True)
+
+
+def start_link_env(vdc, links, grouped=None):
+    """{VAR: app} -> env with PAAS_START_LINKS resolved only at container create (deploy, heal)."""
+    return _build_link_env(vdc, links, "PAAS_START_LINKS", require=False, grouped=grouped)
+
+
+def fresh_start_links(vdc, env, grouped=None):
+    """env of a container about to be (re)created, with its start links pointing at the current addresses"""
+    links = parse_links((env or {}).get("PAAS_START_LINKS"))
+    if not links:
+        return env
+    return dict(env, **start_link_env(vdc, links, grouped))
+
+
+def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None, internal=False, links=None,
+           start_links=None):
     check_app_name(app)
     check_replicas(replicas)
+    if links:
+        env = dict(env or {}, **link_env(vdc, links))
+    if start_links:
+        env = dict(env or {}, **start_link_env(vdc, start_links))
     parts = app_containers(vdc, app)
     numbers = list(range(1, replicas + 1))
+    if internal and not parts["replicas"] and not parts["router"]:
+        if replicas != 1:
+            raise AppError("an --internal app has no router: deploy it with 1 replica")
+        env = dict(env or {}, PAAS_INTERNAL="1")
     if parts["replicas"]:
         template = parts["replicas"][min(parts["replicas"])]
         merged_env = dict(template.get("env") or {})
         if env:
             merged_env.update(env)
         use_mem = mem_mb or template.get("mem_mb") or REPLICA_MEM_MB
-        return _rolling_replace(
+        address = _rolling_replace(
             vdc,
             app,
             numbers,
@@ -256,11 +429,17 @@ def deploy(vdc, app, image, replicas, port, command=None, env=None, mem_mb=None,
             merged_env or None,
             use_mem,
         )
+        remember(vdc, app, replicas=replicas)
+        return address
     if parts["router"]:
         release_campus_port(vdc, parts["router"])
         delete_all(vdc, [router_name(app)])
     create_all(vdc, [replica_spec(app, n, image, command, port, env=env, mem_mb=mem_mb) for n in numbers])
-    return start_router(vdc, app, numbers, public=not internal)
+    # an app whose containers were all lost gets its old campus port back (the URL stays)
+    old_port = None if internal else (specs(vdc).get(app) or {}).get("campus_port")
+    address = start_router(vdc, app, numbers, public=not internal, campus_port=old_port)
+    remember(vdc, app, replicas=replicas)
+    return address
 
 
 def logs(vdc, app, tail=100, replica=None, router=False):
@@ -331,6 +510,7 @@ def set_env(vdc, app, updates=None, unset=None):
         new_env or None,
         template.get("mem_mb") or REPLICA_MEM_MB,
     )
+    remember(vdc, app)
     return new_env, True
 
 
@@ -365,14 +545,15 @@ def scale(vdc, app, replicas, scale_down_hosts=False):
         delete_all(vdc, excess)
         if scale_down_hosts:
             scale_down_empty_hosts(vdc)
+    remember(vdc, app, replicas=replicas)
     return True
 
 
-def _is_dead(container, error_hosts):
+def _is_dead(container, lost_hosts):
     return (
         container.get("state") != "running"
         or container.get("status") == "error"
-        or container.get("host") in error_hosts
+        or container.get("host") in lost_hosts
     )
 
 
@@ -383,89 +564,198 @@ def _create_with_retry(vdc, spec, retries, retry_wait):
             return
         except ApiError as e:
             if e.status in (409, 502) and attempt < retries:
+                # a failed job leaves the record (status error): the next try would get "409 exists"
+                # (drill 6: a host lost its address mid-create, the retries then all hit "exists")
+                try:
+                    c = vdc.containers("GET", "/" + urllib.parse.quote(spec["name"], safe=""))
+                    if c.get("status") == "error":
+                        delete_all(vdc, [spec["name"]])
+                except ApiError:
+                    pass
                 time.sleep(retry_wait)
                 continue
             raise
 
 
-def heal(vdc, app, retries=3, retry_wait=15):
-    """Recover dead replicas and/or router after a host failure."""
-    check_app_name(app)
-    parts = app_containers(vdc, app, state=True)
-    router = parts["router"]
-    replicas = parts["replicas"]
-    if not router and not replicas:
-        raise AppError(f"no app {app}")
+def lost_hosts(listing, hosts):
+    """Container hosts that are gone: in error, or whose containers the service cannot see (state unknown)."""
+    lost = {h["name"] for h in hosts if h.get("status") == "error"}
+    lost |= {c["host"] for c in listing if c.get("host") and c.get("state") == "unknown"}
+    return lost
 
-    hosts = vdc.containers("GET", "/hosts")
-    error_hosts = {h["name"] for h in hosts if h.get("status") == "error"}
 
-    dead_replicas = {n: c for n, c in replicas.items() if _is_dead(c, error_hosts)}
-    healthy_replicas = {n: c for n, c in replicas.items() if n not in dead_replicas}
-    router_dead = router is None or _is_dead(router, error_hosts)
-    public = is_public(router) if router else True
-    keep_port = None
-    if router_dead and router is not None and public:
-        # read it now: deleting the dead router and its host can release the port
-        old = find_campus_port(vdc, router)
-        keep_port = old and old.get("campus_port")
+_HEAL_LOCK = threading.Lock()
 
-    if not dead_replicas and not router_dead:
-        return {"repaired_replicas": [], "recreated_router": False, "deleted_hosts": []}
 
-    # Immediately remove dead upstreams from a surviving router so traffic avoids dead nodes
-    if not router_dead and healthy_replicas:
-        reload_router(vdc, app, [upstream(healthy_replicas[n]) for n in sorted(healthy_replicas)])
+def heal_all(vdc, retries=3, retry_wait=15, settle_s=None):
+    """One heal at a time (server.py runs requests in threads): a second one waits, then finds the work
+    done. Two heals at once delete and recreate each other's containers (drill 5)."""
+    with _HEAL_LOCK:
+        return _heal_all(vdc, retries, retry_wait, settle_s)
 
-    dead_names = [replica_name(app, n) for n in sorted(dead_replicas)]
-    if router_dead and router is not None:
-        dead_names.append(router_name(app))
-    if dead_names:
-        delete_all(vdc, dead_names)
 
-    dead_hosts = {
-        c["host"] for c in list(dead_replicas.values()) + ([router] if router_dead and router else [])
-        if c.get("host")
-    } | error_hosts
+def _reload_surviving_routers(vdc, grouped, lost):
+    for app, parts in grouped.items():
+        router = parts["router"]
+        healthy = [
+            parts["replicas"][n]
+            for n in sorted(parts["replicas"])
+            if not _is_dead(parts["replicas"][n], lost)
+        ]
+        if len(healthy) < len(parts["replicas"]) and router and not _is_dead(router, lost) and healthy:
+            reload_router(vdc, app, [u for u in (upstream(c) for c in healthy) if u])
 
-    deleted_hosts = []
-    # Re-fetch hosts after deleting dead containers so empty dead hosts can be removed cleanly
-    current_hosts = {h["name"]: h for h in vdc.containers("GET", "/hosts")}
-    for hname in sorted(dead_hosts):
-        h = current_hosts.get(hname)
-        if not h or h.get("containers") or h.get("stacks"):
+
+def _delete_lost_hosts(vdc, lost):
+    deleted = []
+    for h in vdc.containers("GET", "/hosts"):
+        if h["name"] not in lost or h.get("containers") or h.get("stacks"):
             continue
         try:
-            job = vdc.containers("DELETE", "/hosts/" + urllib.parse.quote(hname, safe=""))
+            job = vdc.containers("DELETE", "/hosts/" + urllib.parse.quote(h["name"], safe=""))
             vdc.wait(job, "containers")
-            deleted_hosts.append(hname)
+            deleted.append(h["name"])
         except ApiError as e:
             if e.status not in (404, 409):
                 raise
+    return deleted
 
-    template = healthy_replicas[min(healthy_replicas)] if healthy_replicas else None
-    for n in sorted(dead_replicas):
-        src = template or dead_replicas[n]
-        spec = replica_spec(
-            app,
-            n,
-            src["image"],
-            src.get("command"),
-            src["ports"][0]["port"],
-            env=src.get("env") or None,
-            mem_mb=src.get("mem_mb") or REPLICA_MEM_MB,
+
+def _restore_missing_apps(vdc, pending, retries, retry_wait):
+    report = {}
+    current = apps(vdc)
+    for app, spec in sorted(specs(vdc).all().items()):
+        parts = current.get(app, no_containers())
+        wanted = list(range(1, int(spec.get("replicas") or 1) + 1))
+        missing = [
+            n for n in wanted
+            if n not in parts["replicas"] and replica_name(app, n) not in pending
+        ]
+        internal = bool(spec.get("internal"))
+        router_missing = not internal and parts["router"] is None and router_name(app) not in pending
+        if not missing and not router_missing:
+            continue
+        live = [parts["replicas"][n] for n in sorted(parts["replicas"])]
+        src = live[0] if live else spec  # Live replica carries the newest env from rolling updates.
+        placed, unplaced = [], []
+        for n in missing:
+            port = (src.get("ports") or [{}])[0].get("port") if live else spec.get("port")
+            rs = replica_spec(
+                app, n, src.get("image"), src.get("command") or None, port,
+                env=fresh_start_links(vdc, dict(src.get("env") or {}) or None),
+                mem_mb=src.get("mem_mb") or REPLICA_MEM_MB,
+            )
+            try:
+                _create_with_retry(vdc, rs, retries=retries, retry_wait=retry_wait)
+                placed.append(n)
+            except ApiError as e:
+                # No spoke room left: run degraded on surviving replicas instead of failing the app.
+                unplaced.append(n)
+                try:
+                    delete_all(vdc, [replica_name(app, n)])
+                except ApiError:
+                    pass
+                print(f"heal: {app}: replica {n} not placed ({e}); running degraded", file=sys.stderr)
+        alive = sorted(set(parts["replicas"]) | set(placed))
+        if alive and not internal:
+            start_router(vdc, app, alive, public=spec.get("public", True), campus_port=spec.get("campus_port"))
+        report[app] = {"repaired_replicas": placed, "recreated_router": router_missing}
+        if unplaced:
+            report[app]["unplaced"] = unplaced
+    return report
+
+
+def _heal_all(vdc, retries=3, retry_wait=15, settle_s=None):
+    """Bring every app back to its spec after container hosts are lost (e.g. a laptop pull)."""
+    listing = settle(vdc, settle_s)
+    lost = lost_hosts(listing, vdc.containers("GET", "/hosts"))
+    grouped = _group_apps(listing)
+    pending = {c["name"] for c in listing if c.get("status") in PENDING}
+    ports = vdc.api("GET", "/tenant/ports") or []
+    for app, parts in grouped.items():
+        remember(vdc, app, parts, ports=ports)
+
+    _reload_surviving_routers(vdc, grouped, lost)
+
+    doomed = [
+        c["name"]
+        for c in listing
+        if parse_container_name(c["name"])
+        and c["name"] not in pending
+        and (
+            (_is_dead(c, lost) and (c.get("host") in lost or c.get("status") == "error" or c.get("state") != "running"))
+            # Failed creates leave error records with no host, blocking the name with 409.
+            or (c.get("status") == "error" and not c.get("host"))
         )
-        _create_with_retry(vdc, spec, retries=retries, retry_wait=retry_wait)
+    ]
+    delete_all(vdc, sorted(set(doomed)))
 
-    all_numbers = sorted(replicas.keys())
-    if all_numbers:
-        start_router(vdc, app, all_numbers, public=public, campus_port=keep_port)
+    deleted_hosts = _delete_lost_hosts(vdc, lost)
+    report = _restore_missing_apps(vdc, pending, retries, retry_wait)
+    for app, changed in resolve_links(vdc).items():
+        report.setdefault(app, {"repaired_replicas": [], "recreated_router": False})["relinked"] = changed
+    for app in report:
+        remember(vdc, app)
+    report["_deleted_hosts"] = deleted_hosts
+    return report
 
-    return {
-        "repaired_replicas": sorted(dead_replicas.keys()),
-        "recreated_router": router_dead,
-        "deleted_hosts": deleted_hosts,
-    }
+
+def heal(vdc, app, retries=3, retry_wait=15, settle_s=None):
+    """Heal after a host failure. Lost hosts affect every app on them, so all apps are healed;
+    the result is the one for APP (plus the hosts deleted). APP may have no containers left at all:
+    its spec is enough."""
+    check_app_name(app)
+    parts = app_containers(vdc, app)
+    if not parts["replicas"] and not parts["router"] and specs(vdc).get(app) is None:
+        raise AppError(f"no app {app}")
+    report = heal_all(vdc, retries=retries, retry_wait=retry_wait, settle_s=settle_s)
+    mine = report.get(app, {"repaired_replicas": [], "recreated_router": False})
+    others = sorted(a for a in report if a not in (app, "_deleted_hosts"))
+    return dict(mine, deleted_hosts=report["_deleted_hosts"], also_healed=others)
+
+
+# ------------------------------------------------------------------- internal apps and links
+def is_routerless(parts):
+    """An internal app deployed with --internal has no router: it is reached at its replica."""
+    reps = parts["replicas"]
+    return bool(reps) and (reps[min(reps)].get("env") or {}).get("PAAS_INTERNAL") == "1"
+
+
+def app_internal_address(parts):
+    """<host address>:<host port> where other apps of the tenant reach this app."""
+    if is_routerless(parts):
+        return upstream(parts["replicas"][min(parts["replicas"])])
+    return internal_address(parts["router"]) if parts["router"] else None
+
+
+def parse_links(text):
+    """'VAR=app,VAR2=app2' -> {VAR: app}"""
+    out = {}
+    for item in (text or "").split(","):
+        if "=" in item:
+            var, target = item.split("=", 1)
+            out[var.strip()] = target.strip()
+    return out
+
+
+def resolve_links(vdc):
+    """Point every linked env var at the current internal address of its target app.
+    Returns {app: [vars changed]} for the apps that were updated (rolling update)."""
+    grouped = apps(vdc)
+    changed = {}
+    for app, parts in sorted(grouped.items()):
+        if not parts["replicas"]:
+            continue
+        env = parts["replicas"][min(parts["replicas"])].get("env") or {}
+        updates = {}
+        for var, target in parse_links(env.get("PAAS_LINKS")).items():
+            addr = app_internal_address(grouped.get(target, no_containers()))
+            if addr and env.get(var) != f"http://{addr}":
+                updates[var] = f"http://{addr}"
+        if updates:
+            set_env(vdc, app, updates=updates)
+            changed[app] = sorted(updates)
+    return changed
 
 
 def remove(vdc, app):
@@ -476,7 +766,9 @@ def remove(vdc, app):
         release_campus_port(vdc, parts["router"])
         names.insert(0, router_name(app))
     delete_all(vdc, names)
-    return bool(names)
+    had_spec = specs(vdc).get(app) is not None
+    specs(vdc).drop(app)                     # deleted on purpose: heal must not bring it back
+    return bool(names) or had_spec
 
 
 def demo_command(port):
@@ -513,6 +805,10 @@ class RemotePaas:
             except ValueError:
                 detail = raw or e.reason
             raise AppError(f"PaaS API {e.code}: {detail}") from None
+
+
+def _app_path(app, suffix=""):
+    return f"/apps/{urllib.parse.quote(app, safe='')}{suffix}"
 
 
 def _print_logs(entries):
@@ -554,7 +850,11 @@ def cmd_deploy(backend, args):
             payload["env"] = env
         if args.internal:
             payload["internal"] = True
-        res = backend.request("POST", f"/apps/{urllib.parse.quote(args.app, safe='')}/deploy", payload)
+        if args.link:
+            payload["links"] = parse_links(",".join(args.link))
+        if args.start_link:
+            payload["start_links"] = parse_links(",".join(args.start_link))
+        res = backend.request("POST", _app_path(args.app, "/deploy"), payload)
         print(f"{args.app}: {res['replicas']} replicas, campus address {res['address']}")
         return
 
@@ -564,7 +864,8 @@ def cmd_deploy(backend, args):
     else:
         image, command, port = args.image, None, args.port or 80
     address = deploy(backend, args.app, image, args.replicas, port, command, env=env, mem_mb=args.mem_mb,
-                     internal=args.internal)
+                     internal=args.internal, links=parse_links(",".join(args.link or [])),
+                     start_links=parse_links(",".join(args.start_link or [])))
     kind = "internal address" if args.internal else "campus address"
     print(f"{args.app}: {args.replicas} replicas, {kind} {address}")
 
@@ -573,7 +874,7 @@ def cmd_scale(backend, args):
     if isinstance(backend, RemotePaas):
         res = backend.request(
             "POST",
-            f"/apps/{urllib.parse.quote(args.app, safe='')}/scale",
+            _app_path(args.app, "/scale"),
             {"replicas": args.replicas, "scale_down_hosts": args.scale_down_hosts},
         )
         changed = res.get("changed", True)
@@ -592,7 +893,7 @@ def cmd_logs(backend, args):
         elif args.replica is not None:
             params["replica"] = str(args.replica)
         q = urllib.parse.urlencode(params)
-        res = backend.request("GET", f"/apps/{urllib.parse.quote(args.app, safe='')}/logs?{q}")
+        res = backend.request("GET", f"{_app_path(args.app, '/logs')}?{q}")
         _print_logs(res.get("logs", {}))
         return
     entries = logs(backend, args.app, tail=args.tail, replica=args.replica, router=args.router)
@@ -604,7 +905,7 @@ def cmd_env(backend, args):
     unset = list(args.unset or [])
     if not updates and not unset:
         if isinstance(backend, RemotePaas):
-            res = backend.request("GET", f"/apps/{urllib.parse.quote(args.app, safe='')}/env")
+            res = backend.request("GET", _app_path(args.app, "/env"))
             _print_env(args.app, res.get("env", {}))
         else:
             _print_env(args.app, get_env(backend, args.app))
@@ -613,7 +914,7 @@ def cmd_env(backend, args):
     if isinstance(backend, RemotePaas):
         res = backend.request(
             "POST",
-            f"/apps/{urllib.parse.quote(args.app, safe='')}/env",
+            _app_path(args.app, "/env"),
             {"set": updates, "unset": unset},
         )
         new_env, changed = res.get("env", {}), res.get("changed", False)
@@ -624,16 +925,20 @@ def cmd_env(backend, args):
 
 def cmd_heal(backend, args):
     if isinstance(backend, RemotePaas):
-        res = backend.request("POST", f"/apps/{urllib.parse.quote(args.app, safe='')}/heal", {})
+        backend.timeout = max(backend.timeout, SETTLE_SECONDS + 900)   # waits for running jobs, then rebuilds
+        res = backend.request("POST", _app_path(args.app, "/heal"), {})
     else:
         res = heal(backend, args.app)
-    if not res["repaired_replicas"] and not res["recreated_router"]:
+    if not res["repaired_replicas"] and not res["recreated_router"] and not res.get("relinked"):
         print(f"{args.app}: healthy")
     else:
         print(
             f"{args.app}: repaired replicas={res['repaired_replicas']} "
             f"recreated_router={res['recreated_router']} deleted_hosts={res['deleted_hosts']}"
+            + (f" relinked={res['relinked']}" if res.get("relinked") else "")
         )
+    if res.get("also_healed"):
+        print(f"also healed (they shared the lost hosts): {', '.join(res['also_healed'])}")
 
 
 def cmd_list(backend, args):
@@ -649,14 +954,15 @@ def cmd_list(backend, args):
     for app, parts in sorted(apps(backend).items()):
         router = parts["router"]
         state = router["status"] if router else "none"
-        address = campus_address(backend, router, ports) if is_public(router) else "-"
+        public = router is not None and is_public(router) and not is_routerless(parts)
+        address = campus_address(backend, router, ports) if public else "-"
         print(f"{app}\treplicas={len(parts['replicas'])}\trouter={state}\taddress={address}"
-              f"\tinternal={internal_address(router) or '-'}")
+              f"\tinternal={app_internal_address(parts) or '-'}")
 
 
 def cmd_delete(backend, args):
     if isinstance(backend, RemotePaas):
-        res = backend.request("DELETE", f"/apps/{urllib.parse.quote(args.app, safe='')}")
+        res = backend.request("DELETE", _app_path(args.app))
         deleted = res.get("deleted", False)
     else:
         deleted = remove(backend, args.app)
@@ -682,7 +988,12 @@ def parser():
     d.add_argument("--env", action="append", metavar="KEY=VALUE",
                    help="environment variable (may be repeated)")
     d.add_argument("--internal", action="store_true",
-                   help="no campus port: a backing service reached only from the tenant's subnet")
+                   help="no router, no campus port: a backing service reached only from the tenant's subnet")
+    d.add_argument("--link", action="append", metavar="VAR=APP",
+                   help="set VAR to http://<APP's internal address> and keep it current after heal (repeatable)")
+    d.add_argument("--start-link", action="append", metavar="VAR=APP",
+                   help="set VAR to APP's internal address whenever a container starts (deploy, heal), never by "
+                        "rolling a running one: e.g. a store's peer (repeatable)")
     d.set_defaults(func=cmd_deploy)
 
     s = sub.add_parser("scale", help="change the number of replicas")
@@ -728,6 +1039,8 @@ def main(argv=None, vdc=None):
                 backend = Vdc.from_env()
             except KeyError as e:
                 raise AppError(f"set {e.args[0]} (or PAAS_URL) in the environment")
+            global SPEC_FILE
+            SPEC_FILE = os.environ.get("PAAS_SPEC_FILE") or os.path.expanduser("~/.vdc-paas/apps.json")
         args.func(backend, args)
     except (AppError, ApiError, OSError) as e:
         print(f"paas: {e}", file=sys.stderr)

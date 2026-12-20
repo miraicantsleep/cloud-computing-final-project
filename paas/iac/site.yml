@@ -4,7 +4,10 @@
 #
 # Run it a second time: reports changed=0 (idempotent).
 # Required environment variables on the Ansible controller:
-#   VDC_API, VDC_USER, VDC_PASS, PAAS_TOKEN (optional: VDC_CONTAINERS, PAAS_PORT)
+#   VDC_API, VDC_USER, VDC_PASS, PAAS_TOKEN (optional: VDC_CONTAINERS, PAAS_PORT, PAAS_VDC_API)
+# PAAS_VDC_API: the cloud API as paasctrl itself reaches it (default VDC_API). The campus address of
+# <lab-pc> changes with the network it is on; http://10.0.2.2:36100 (the main PC as seen through the
+# hub's user-mode uplink) does not, so the PaaS keeps working after a move.
 
 - name: Configure PaaS control VM
   hosts: "{{ paas_host | default('paasctrl') }}"
@@ -13,7 +16,7 @@
   vars:
     paas_dir: /opt/vdc-paas
     paas_port: "{{ lookup('env', 'PAAS_PORT') | default('8095', true) }}"
-    vdc_api: "{{ lookup('env', 'VDC_API') }}"
+    vdc_api: "{{ lookup('env', 'PAAS_VDC_API') | default(lookup('env', 'VDC_API'), true) }}"
     vdc_containers: "{{ lookup('env', 'VDC_CONTAINERS') | default('', true) }}"
     vdc_user: "{{ lookup('env', 'VDC_USER') }}"
     vdc_pass: "{{ lookup('env', 'VDC_PASS') }}"
@@ -56,6 +59,20 @@
         - "{{ paas_dir }}/paas"
         - "{{ paas_dir }}/provider"
 
+    - name: Create the PaaS state directory (app specs, with their env secrets)
+      ansible.builtin.file:
+        path: /var/lib/vdc-paas
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Restrict an existing spec file to root
+      ansible.builtin.file:
+        path: /var/lib/vdc-paas/apps.json
+        mode: "0600"
+      failed_when: false
+
     - name: Copy PaaS Python modules
       ansible.builtin.copy:
         src: "{{ repo_root }}/paas/{{ item }}"
@@ -94,6 +111,7 @@
           VDC_PASS={{ vdc_pass | quote }}
           PAAS_TOKEN={{ paas_token | quote }}
           PAAS_PORT={{ paas_port | quote }}
+          PAAS_SPEC_FILE=/var/lib/vdc-paas/apps.json
       no_log: true
       notify: restart vdc-paas
 

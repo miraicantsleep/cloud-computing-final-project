@@ -48,6 +48,16 @@
       "max_ips": 4,
       "max_ports": 10,
       "max_floating_ips": 2
+    },
+    "paas": {
+      "max_vms": 8,
+      "max_vcpus": 14,
+      "max_mem_mb": 8192,
+      "max_disk_gb": 120,
+      "max_tunnels": 2,
+      "max_ips": 4,
+      "max_ports": 10,
+      "max_floating_ips": 2
     }
   },
   "container_service": {

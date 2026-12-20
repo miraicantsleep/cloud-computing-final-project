@@ -1,7 +1,0 @@
-# d3-paas-tenant — 2026-12-19 11:30 UTC, run on <lab-pc> (host 1)
-
-$ python3 provider/manage_catalog.py onboard paas --admin paasadmin --password *** --tier dev
-paas: created (tier=dev)
-=== Tenants ===
-  d1test          vni=100 10.100.20.0/24   vms=2/4 mem=1536/2048MB ports=0/5
-  paas            vni=101 10.101.20.0/24   vms=0/6 mem=0/8192MB ports=0/10

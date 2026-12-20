@@ -22,9 +22,23 @@ RUNNER_USER="${RUNNER_USER:-$(id -un)}"
 IAC_LAB_DST="${IAC_LAB_DST:-/opt/cloud2023/iac-lab}"
 
 echo "==> 1/5 Installing prerequisite packages (Docker, Ansible, Python, curl)"
-sudo apt-get update -qq
-sudo apt-get install -y -qq curl git docker.io ansible-core python3 python3-yaml python3-requests
+# install only what is missing; an apt failure (e.g. an unrelated broken package on a rolling
+# distribution) is not fatal as long as the tools end up present
+need=()
+for c in curl git python3 docker; do command -v "$c" >/dev/null || need+=("$c"); done
+[ "${#need[@]}" -eq 0 ] || { sudo apt-get update -qq || true; sudo apt-get install -y -qq "${need[@]/docker/docker.io}" || true; }
+python3 -c "import yaml, requests" 2>/dev/null || sudo apt-get install -y -qq python3-yaml python3-requests || true
+# ansible-core: the distribution's when it installs cleanly, else a venv (/opt/vdc-ci) linked into /usr/local/bin
+if ! command -v ansible-playbook >/dev/null && ! sudo apt-get install -y -qq ansible-core 2>/dev/null; then
+  sudo python3 -m venv /opt/vdc-ci
+  sudo /opt/vdc-ci/bin/pip install -q ansible-core pyyaml requests
+  for b in ansible ansible-playbook ansible-galaxy; do sudo ln -sf /opt/vdc-ci/bin/$b /usr/local/bin/$b; done
+fi
+for c in curl git python3 docker ansible-playbook; do command -v "$c" >/dev/null || { echo "missing: $c" >&2; exit 1; }; done
+python3 -c "import yaml, requests" || { echo "missing: python3 yaml/requests" >&2; exit 1; }
 sudo usermod -aG docker "$RUNNER_USER"
+# the autoscaler compares router log times with this PC's clock: keep it in sync
+sudo timedatectl set-ntp true 2>/dev/null || echo "warning: enable time sync on this PC (NTP)" >&2
 
 echo "==> 2/5 Installing Ansible collections"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

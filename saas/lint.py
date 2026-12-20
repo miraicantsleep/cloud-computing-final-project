@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static lint & sanity checks for the CloudNotes SaaS directory (stdlib only)."""
+"""Static lint & sanity checks for the Note App SaaS directory (stdlib only)."""
 import os
 import py_compile
 import re
@@ -10,6 +10,7 @@ REQUIRED_FILES = ("app.py", "store.py", "ui.html", "Dockerfile", "deploy.py", "p
 FORBIDDEN_PATTERNS = (
     ("campus IP leak", re.compile(r"\b10\.28\.\d+\.\d+\b")),
     ("hardcoded private key", re.compile(r"BEGIN (?:OPENSSH|RSA|EC) PRIVATE KEY")),
+    ("hardcoded database credentials", re.compile(r"postgres(?:ql)?://[^/\s'\"]+:[^@\s'\"]+@")),
 )
 
 

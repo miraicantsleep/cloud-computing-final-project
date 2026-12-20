@@ -1,7 +1,7 @@
-# Application CI/CD pipeline for CloudNotes SaaS (self-hosted runner on <campus-pc>).
+# Application CI/CD pipeline for Note App SaaS (self-hosted runner on <campus-pc>).
 # Repository Settings > Secrets and variables > Actions:
-#   secrets:   VDC_USER, VDC_PASS, GITHUB_TOKEN
-#   variables: VDC_API (e.g. http://<lab-pc>:36100)
+#   secrets:   VDC_USER, VDC_PASS, PAAS_TOKEN, SAAS_SECRET, SAAS_DATABASE_URL, GITHUB_TOKEN
+#   variables: VDC_API (e.g. http://<lab-pc>:36100), PAAS_URL
 
 name: saas-pipeline
 
@@ -33,6 +33,7 @@ env:
   PAAS_URL: ${{ vars.PAAS_URL }}
   PAAS_TOKEN: ${{ secrets.PAAS_TOKEN }}
   SAAS_SECRET: ${{ secrets.SAAS_SECRET }}
+  SAAS_DATABASE_URL: ${{ secrets.SAAS_DATABASE_URL }}
 
 jobs:
   test:
@@ -73,11 +74,10 @@ jobs:
     runs-on: [self-hosted, vdc]
     steps:
       - uses: actions/checkout@v4
-      - name: Deploy to staging (own store) and run the multi-tenant smoke test
+      - name: Deploy to staging (Supabase staging schema) and run the multi-tenant smoke test
         run: |
           IMAGE="${{ needs.build_and_push.outputs.image_tag }}"
-          python3 saas/deploy.py store saasdbstg "$IMAGE"
-          python3 saas/deploy.py deploy saasstaging "$IMAGE" --store saasdbstg \
+          python3 saas/deploy.py deploy saasstaging "$IMAGE" --db-schema staging \
             --replicas 1 --mem-mb 200 --smoke --e2e-isolation
 
   deploy_production:
@@ -88,20 +88,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Deploy to production with automatic rollback on failure
         run: |
-          STATE_FILE="/tmp/cloudnotes-last-good-image"
+          STATE_FILE="/tmp/noteapp-last-good-image"
           NEW_IMAGE="${{ needs.build_and_push.outputs.image_tag }}"
           PREV_IMAGE=""
           if [ -f "$STATE_FILE" ]; then
             PREV_IMAGE="$(cat "$STATE_FILE")"
           fi
-          python3 saas/deploy.py store saasdb "$NEW_IMAGE"
-          # rolling update: replicas are replaced one at a time behind the router, the store is not touched
-          if python3 saas/deploy.py deploy saas "$NEW_IMAGE" --store saasdb --replicas 2 --smoke; then
+          # rolling update: stateless replicas are replaced one at a time behind the router, sharing Supabase Postgres
+          if python3 saas/deploy.py deploy saas "$NEW_IMAGE" --db-schema public --replicas 2 --smoke; then
             echo "$NEW_IMAGE" > "$STATE_FILE"
           else
             if [ -n "$PREV_IMAGE" ] && [ "$PREV_IMAGE" != "$NEW_IMAGE" ]; then
               echo "Production smoke test failed; rolling back to $PREV_IMAGE"
-              python3 saas/deploy.py rollback saas "$PREV_IMAGE" --store saasdb --replicas 2 --port 80
+              python3 saas/deploy.py rollback saas "$PREV_IMAGE" --db-schema public --replicas 2 --port 80
             fi
             exit 1
           fi

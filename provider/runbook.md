@@ -1,24 +1,22 @@
-# Provider Operations Runbook (Part 1 — Role 1)
+# Provider Operations Runbook
 
-**Owner:** `nab` (Role 1 — DC Operations)  
-**Scope:** Day-2 procedures for operating the 5-host `vdc-cluster` data center. Any team member can follow this runbook step by step without prior context.  
-*(All real campus addresses and credentials are replaced with placeholders per Rule 6.)*
+Day-2 operational procedures for managing the five-laptop `vdc-cluster` data center. Any team member can follow this runbook step by step without prior context. Campus IP addresses and credentials are replaced with placeholders (`<lab-pc>`, `<campus-pc>`, `<laptop-N>`).
 
-> **Important operational note:** Never run two `sudo ./cluster.sh ...` commands concurrently on the same host. `cluster.sh` rebuilds `state/trace.d/` at startup; concurrent invocations can race on symlinks and exit with code 127.
+> **Operational note:** Never run two `sudo ./cluster.sh ...` commands concurrently on the same host. `cluster.sh` rebuilds `state/trace.d/` at startup; concurrent calls can race on symlinks and exit with code `127`.
 
 ---
 
-## Quick Health Check (Run Before Any Maintenance)
+## Quick Health Check
 
-On `<lab-pc>` (main PC, host ID `1`):
+Run on `<lab-pc>` (host ID `1`) before any maintenance or demo session:
 
 ```bash
 cd ~/cloud2023/vdc-cluster
 sudo ./cluster.sh list                  # local hub + hv101 + cluster-wide node summary
-sudo ./cluster.sh hubctl nodes          # expect all 10 nodes Status=Ready
+sudo ./cluster.sh hubctl nodes          # expect all 13 nodes Status=Ready
 sudo ./cluster.sh hubctl vms            # inspect running tenant VMs and their nodes
 sudo ./cluster.sh edge status           # verify EDGE_ALLOW and forwarded ports
-sudo ./cluster.sh cloud status          # redis, api, worker, meter all running
+sudo ./cluster.sh cloud status          # redis, api, worker all running
 systemctl is-active vdc-containers vdc-portal vdc-meter vdc-cluster
 ```
 
@@ -33,27 +31,27 @@ systemctl is-active vdc-containers vdc-portal vdc-meter vdc-cluster
    ls -l /dev/kvm
    ```
 2. Packages installed: `qemu-system-x86`, `qemu-utils`, `socat`, `wireguard-tools`, `iptables`, `iproute2`, `tcpdump`, `python3`.
-3. Suspend on idle/lid-close disabled.
-4. Pick the next unused `HOST_ID` (`2..254`, e.g., `6` → underlay `10.20.6.1`, spokes `hv601`, `hv602`).
+3. Suspend on idle and lid-close disabled.
+4. Pick the next unused `HOST_ID` (`2..254`, e.g. `6` → underlay `10.20.6.1`, spokes `hv601`, `hv602`).
 
-### Path A: Same Underlay Switch (`UPLINK_NIC`, e.g. `enp6s19`)
+### Path A: Same Underlay Switch (`<UPLINK_NIC>`)
 
-1. **On `<lab-pc>` (main PC):** export the host bundle (contains spoke image, `cluster.conf`, join token, and lab key — transfer privately):
+1. **On `<lab-pc>`:** export the worker host bundle (contains spoke image, `cluster.conf`, join token, and lab key — transfer privately):
    ```bash
    cd ~/cloud2023/vdc-cluster
    sudo ./cluster.sh host export vdc-host-bundle.tar
    ```
-2. **Copy `vdc-host-bundle.tar` to the new laptop**, unpack it, and verify the uplink NIC has **no IP address**:
+2. **Copy `vdc-host-bundle.tar` to the new laptop**, unpack it, and verify the underlay NIC has **no IP address**:
    ```bash
    mkdir -p ~/vdc-cluster && tar xf vdc-host-bundle.tar -C ~/vdc-cluster
    cd ~/vdc-cluster
-   ip addr show <UPLINK_NIC>     # must have no inet address; disconnect from NetworkManager if needed
+   ip addr show <UPLINK_NIC>     # must have no inet address; set unmanaged in NetworkManager if needed
    ```
-3. **Initialize the host, bring up the underlay, and verify 1600-byte MTU:**
+3. **Initialize the host, bring up the underlay, and verify MTU `1500`:**
    ```bash
    sudo ./cluster.sh host init <HOST_ID> <UPLINK_NIC>
    sudo ./cluster.sh net-up
-   sudo ./cluster.sh mtu-check   # expect: 1600-byte frames reach 10.20.0.2: ok
+   sudo ./cluster.sh mtu-check   # expect: 1500-byte frames reach 10.20.0.2: ok
    ```
 4. **Add spokes and enable autostart:**
    ```bash
@@ -65,7 +63,7 @@ systemctl is-active vdc-containers vdc-portal vdc-meter vdc-cluster
    ```bash
    sudo ./cluster.sh hubctl nodes        # new spokes hv<ID>01, hv<ID>02 show Status=Ready
    ```
-6. **Record the change** in `provider/team-log.md`.
+6. **Record the change** in [team-log.md](team-log.md).
 
 ### Path B: Remote Laptop on Another Subnet (WireGuard `--wg`)
 
@@ -88,22 +86,22 @@ systemctl is-active vdc-containers vdc-portal vdc-meter vdc-cluster
 
 ---
 
-## Procedure 2: Remove a Laptop Cleanly (Planned Maintenance / Decommission)
+## Procedure 2: Remove a Laptop Cleanly (Planned Maintenance)
 
 1. **Identify all guests running on the target laptop's spokes** (example: `<laptop-5>` with `hv501`, `hv502`):
    ```bash
    # On <lab-pc>:
    sudo ./cluster.sh hubctl vms | grep -E 'GUEST|hv5'
    ```
-2. **Migrate or drain workloads off those spokes:**
-   - **PaaS apps:** scale or redeploy / heal onto other hosts, or delete temporary container hosts after draining containers:
+2. **Drain or migrate workloads off those spokes:**
+   - **PaaS apps:** scale/redeploy onto other hosts and reclaim empty container hosts:
      ```bash
-     # From <campus-pc> (with PAAS_URL/PAAS_TOKEN or VDC_API/VDC_USER/VDC_PASS):
+     # From <campus-pc>:
      python3 paas/paas.py list
-     python3 provider/scale_down_hosts.py --dry-run
+     python3 provider/ops/scale_down_hosts.py --dry-run
      ```
    - **IaaS VMs:** delete via the Cloud API (`DELETE /tenant/vms/<name>`) or `sudo ./cluster.sh hubctl vm del <name>` (`cluster.sh rm` refuses while a spoke still hosts guests).
-3. **On the target worker laptop:** turn off autostart, stop and remove its spokes, and tear down `br-under`:
+3. **On the target worker laptop:** disable autostart, stop and remove spokes, and tear down `br-under`:
    ```bash
    cd ~/vdc-cluster
    sudo ./cluster.sh autostart off
@@ -112,22 +110,22 @@ systemctl is-active vdc-containers vdc-portal vdc-meter vdc-cluster
    sudo ./cluster.sh rm hv502
    sudo ./cluster.sh net-down
    ```
-4. **On `<lab-pc>`:** confirm the spokes are removed from `hubctl nodes` (if any stale entry remains, delete it explicitly; for a WireGuard remote host, also revoke its peer):
+4. **On `<lab-pc>`:** confirm the spokes are removed from `hubctl nodes` (clean up any stale entries or WireGuard peers):
    ```bash
    sudo ./cluster.sh hubctl nodes
-   # If stale entry still appears:
+   # If stale entries remain:
    sudo ./cluster.sh hubctl node del hv501
    sudo ./cluster.sh hubctl node del hv502
    # If joined via WireGuard (--wg):
    sudo ./cluster.sh host remote del 5
    ```
-5. **Record the removal** in `provider/team-log.md`.
+5. **Record the removal** in [team-log.md](team-log.md).
 
 ---
 
 ## Procedure 3: Onboard a New Tenant (Customer Self-Service Account)
 
-Use `provider/manage_catalog.py` from `<campus-pc>` (or `<lab-pc>`) so the tenant gets a standardized quota tier (`standard`, `pipeline`, or `dev` — see [service_catalog.md](service_catalog.md)):
+Use `provider/catalog/manage_catalog.py` from `<campus-pc>` or `<lab-pc>` to assign a standardized quota tier (`standard`, `pipeline`, `dev`, or `paas` — see [service_catalog.md](service_catalog.md)):
 
 1. **Export provider admin credentials:**
    ```bash
@@ -137,16 +135,16 @@ Use `provider/manage_catalog.py` from `<campus-pc>` (or `<lab-pc>`) so the tenan
    ```
 2. **Verify flavors and catalog are synced:**
    ```bash
-   python3 provider/manage_catalog.py check
+   python3 provider/catalog/manage_catalog.py check
    ```
 3. **Create the tenant and its initial tenant-admin account:**
    ```bash
-   python3 provider/manage_catalog.py onboard <tenant-name> \
+   python3 provider/catalog/manage_catalog.py onboard <tenant-name> \
      --admin <tenant-admin-user> \
      --password '<initial-password>' \
-     --tier standard     # or pipeline / dev
+     --tier standard     # standard | pipeline | dev | paas
    ```
-   *(This calls `POST /provider/tenants`, sets the tier quota via `PUT /provider/tenants/<name>/quota`, and creates the `consumer` admin user via `POST /provider/users`.)*
+   *(Calls `POST /provider/tenants`, applies the tier quota via `PUT /provider/tenants/<name>/quota`, and creates the `consumer` admin user via `POST /provider/users`.)*
 4. **Confirm the tenant network and subnet on `<lab-pc>`:**
    ```bash
    sudo ./cluster.sh hubctl tenants | grep -E 'TENANT|<tenant-name>'
@@ -154,152 +152,130 @@ Use `provider/manage_catalog.py` from `<campus-pc>` (or `<lab-pc>`) so the tenan
 5. **Hand off to the customer (without touching their tenant):**
    - Portal URL: `http://<lab-pc>:8080/`
    - Cloud API `/docs`: `http://<lab-pc>:36100/docs`
-   - Username & temporary password (plus `provider/service_catalog.md`)
-6. **Record the onboarding** in `provider/team-log.md`.
+   - Username, temporary password, and [service_catalog.md](service_catalog.md)
+6. **Record the onboarding** in [team-log.md](team-log.md).
 
 ---
 
-## Procedure 4: Recover After a Laptop Is Lost (Unplugged Mid-Demo — Target < 5 Minutes)
+## Procedure 4: Recover After a Laptop Is Lost (Target < 5 Minutes)
 
-> **Scenario:** A worker laptop (`<laptop-2>`..`<laptop-5>`) is suddenly unplugged (power lost or Ethernet cable pulled). `<lab-pc>` (the hub host) stays up. Control-plane services (`hub`, Cloud API, Portal, Container Service, Meter) remain available.
+> **Scenario:** A worker laptop (`<laptop-2..5>`) is suddenly unplugged (power lost or Ethernet cable pulled). `<lab-pc>` (the hub host) stays up, carrying the control plane (`hub`, Cloud API, Portal, Container Service, Meter) and `hv101` (`saas-router` on `:47003`). *Note App* replicas (`saas-1` on `<laptop-4>`, `saas-2` on `<laptop-5>`) are stateless and share Supabase PostgreSQL, so losing any single worker laptop causes **zero data loss** and **zero downtime** when the surviving replica continues serving traffic.
 
-### Phase A — Detect the Failure (~0:00 to 0:40)
+### Phase A — Detect the Failure
 
-1. **Check node health on `<lab-pc>`** (spokes miss 3 × 10s polls = ~30s before `hub` marks them `NotReady`):
+1. **Check node health on `<lab-pc>`** (spokes miss 3 × 10 s polls = ~30 s before `hub` marks them `NotReady`):
    ```bash
    sudo ./cluster.sh hubctl nodes
    ```
-   Look for `STATUS = NotReady` on the lost laptop's spokes (e.g., `hv201`, `hv202`).
-2. **Identify affected guests on those spokes:**
+   Identify which laptop's spokes report `STATUS = NotReady`.
+2. **Check affected guests:**
    ```bash
    sudo ./cluster.sh hubctl vms
    ```
-   Note which VMs belong to IaaS tenants, which are `ctr-<tenant>-*` container hosts, and whether `paasctrl` was affected.
+   Verify whether a container host (`ctr-paas-*`), `paasctrl` (on `<laptop-3>`), or an IaaS tenant VM was on the lost laptop.
 
-### Phase B — Restore PaaS & SaaS Availability (~0:40 to 2:30)
+### Phase B — Restore Full Redundancy
 
-1. **If `paasctrl` (PaaS API VM) was on the lost spoke:** rebuild it declaratively from `<campus-pc>` using IaC (or call `paas.py` in direct mode with `VDC_API`/`VDC_USER`/`VDC_PASS` while `paasctrl` rebuilds):
+Run from `<campus-pc>` (`petruk`) in the repository directory with `PAAS_URL` and `PAAS_TOKEN` set.
+
+1. **If `paas/autoscaler.py saas --heal` is already running:**
+   - The autoscaler automatically detects lost hosts, runs `heal`, drops dead upstreams from `saas-router`, removes dead container hosts, and restores `min_replicas` (2 replicas) on healthy spokes.
+2. **If healing manually (or if `paasctrl` on `<laptop-3>` was on the lost laptop):**
+   - When `paasctrl` is unreachable, switch `paas.py` to direct mode (`unset PAAS_URL`, set `VDC_API`, `VDC_USER`, `VDC_PASS`). Rebuild `paasctrl` afterwards via `paas-infra-pipeline` or `./paas/iac/bootstrap.sh`.
+   - Run one command to heal all affected PaaS apps:
+     ```bash
+     python3 paas/paas.py heal saas
+     ```
+   - `heal` waits for any in-flight jobs, drops dead upstreams from live routers, removes containers on lost hosts plus failed error records, deletes the lost container hosts, and recreates missing replicas (and routers if needed) from the saved app spec (`/var/lib/vdc-paas/apps.json`) on the same campus port. If no free spoke can fit a new host, the app runs degraded on the surviving replica until capacity returns.
+   - If `heal` reports nothing to do right after the pull, wait ~20 s for the container service to mark the lost host's containers `unknown` and run it once more. Never run two heals concurrently.
+3. **Restore target replica count** if the app recovered in degraded mode:
    ```bash
-   # On <campus-pc>:
-   export VDC_API=http://<lab-pc>:36100
-   export VDC_USER=<paas-user>
-   export VDC_PASS='<paas-password>'
-   export PAAS_TOKEN='<paas-token>'
-   export IAC_LAB=/opt/cloud2023/iac-lab
-   # Remove unreachable paasctrl record from Cloud API so vdc.py recreates it on a healthy spoke:
-   python3 -c 'import sys; sys.path.insert(0,"provider"); from vdc_client import Vdc; v=Vdc.from_env(); v.wait(v.api("DELETE","/tenant/vms/paasctrl"),"api")'
-   ./paas/iac/bootstrap.sh
+   python3 paas/paas.py scale saas 2
    ```
-2. **Heal every affected PaaS application** (e.g. `saas` and any demo app) from `<campus-pc>`:
-   ```bash
-   python3 paas/paas.py heal saas
-   ```
-   **What `paas.py heal` does automatically (using only the Container Service API):**
-   - Queries `GET /addon/containers?state=true` and `GET /addon/containers/hosts`.
-   - Immediately removes dead upstreams from any surviving `<app>-router` so traffic stops hitting the dead host.
-   - Deletes dead container records and removes dead/empty `ctr-*` container hosts (`DELETE /addon/containers/hosts/<name>`).
-   - Recreates lost replicas on healthy spokes (because `hub` excludes `NotReady` spokes from `spread` placement; retries automatically if `hub` is still transitioning the spoke to `NotReady`).
-   - Reloads (or recreates on the same campus port) `<app>-router`.
-3. **If `vdc-containers` still marks a lost host `ready` before the spoke times out**, wait ~30s until `hubctl nodes` shows `NotReady`, then re-run `python3 paas/paas.py heal <app>`.
-   - If a dead `ctr-*` VM record blocks tenant quota in the Cloud API after the spoke is `NotReady`, clean up the orphaned VM record via the Cloud API (`DELETE /tenant/vms/<ctr-name>`) or as provider (`sudo ./cluster.sh hubctl vm del <ctr-name>`), then re-run `paas.py heal <app>`.
 
-### Phase C — Verify Service Recovery (~2:30 to 3:30)
+### Phase C — Verify Service Recovery
 
-1. **Check app status and campus URL from `<campus-pc>`:**
+1. **Confirm app status and live health from `<campus-pc>`:**
    ```bash
    python3 paas/paas.py list
-   curl -fsS http://<lab-pc>:<campus-port>/health
+   curl -fsS http://<lab-pc>:47003/health
    ```
-2. **Verify multi-tenant isolation & zero data loss on `saas`:**
+2. **Verify multi-tenant isolation and zero data loss on *Note App*:**
    ```bash
-   python3 saas/deploy.py smoke http://<lab-pc>:<campus-port> --e2e-isolation
+   python3 saas/deploy.py smoke http://<lab-pc>:47003 --e2e-isolation
    ```
 3. **Confirm all surviving container hosts are `ready` on healthy spokes:**
    ```bash
    sudo ./cluster.sh hubctl vms
    ```
 
-### Phase D — Recover Any Plain IaaS Tenant VMs (If Needed)
+### Phase D — Recover Plain IaaS Tenant VMs (If Needed)
 
-- For declarative tenants managed by `vdc.py`: delete the unreachable VM record (`DELETE /tenant/vms/<name>`) and re-run `python3 vdc.py apply -f tenant.yaml -y` followed by `inventory.py` and `ansible-playbook site.yml`.
+- For declarative tenants managed by `vdc.py`: delete the unreachable VM (`DELETE /tenant/vms/<name>`) and re-run `vdc.py apply -f tenant.yaml -y`, `inventory.py`, and `ansible-playbook site.yml`.
 - For unmanaged test VMs: `sudo ./cluster.sh hubctl vm del <name>` and recreate on a healthy spoke.
 
-### Phase E — Re-Join the Laptop When Plugged Back In
+### Phase E — Rejoin the Laptop When Plugged Back In
 
-1. **If only the cable was unplugged (laptop stayed powered on):** reconnect the cable. Within 10–20 seconds `lab-agent` polls `hub` and both spokes return to `STATUS = Ready` in `hubctl nodes`.
-2. **If the laptop lost power:** power it on. With `autostart on`, `vdc-cluster.service` automatically brings up `br-under`, starts `hv<ID>01..02`, and rejoins `hub`.
-   - If `autostart` was off, run on the returning laptop:
-     ```bash
-     cd ~/vdc-cluster
-     sudo ./cluster.sh boot
-     sudo ./cluster.sh mtu-check
-     ```
-3. **Clean up any orphaned libvirt domains on the returning spoke (critical if the laptop only lost its network cable rather than power):** if a replacement VM was already created on a surviving spoke while this laptop was unreachable, the old libvirt domain may still be running locally on the returning spoke and could cause an IP conflict on the tenant subnet. Inspect and remove any stale domain not assigned to that spoke in `hubctl vms`:
+1. **Reconnect the cable / power on the returning laptop** and run the one-command rejoin script in its `vdc-cluster` directory:
    ```bash
-   # On <lab-pc>: compare hubctl vms against local virsh domains on the returning spoke
-   sudo ./cluster.sh hubctl vms
-   sudo ./cluster.sh hubctl exec hv<ID>01 virsh list --all
-   # For any orphaned domain <vm> no longer assigned to hv<ID>01:
-   sudo ./cluster.sh hubctl exec hv<ID>01 sh -c 'virsh destroy <vm> 2>/dev/null || true; virsh undefine <vm> 2>/dev/null || true; rm -f /var/lib/libvirt/images/<vm>.qcow2 /var/lib/libvirt/images/<vm>-seed.iso'
+   cd ~/vdc-cluster && sudo bash <repo>/provider/ops/re_up.sh
    ```
-4. **Record the incident, recovery duration, and outcome** in `provider/team-log.md`.
-
----
-
-## Procedure 5: Clean Cluster Shutdown & Reboot
-
-1. **Shut down worker laptops first** (`PC 2..5`):
-   ```bash
-   cd ~/vdc-cluster
-   sudo ./cluster.sh shutdown
-   ```
-2. **Shut down `<lab-pc>` (PC 1) last:**
+   This flushes any IP from the underlay NIC, marks it unmanaged in NetworkManager, and runs `net-up`, `mtu-check`, and `boot` (and on `<lab-pc>`, also `edge up` and restarts `vdc-containers`, `vdc-portal`, and `vdc-meter`).
+2. **Remove orphan guests on `<lab-pc>` immediately after the laptop rejoins:**
    ```bash
    cd ~/cloud2023/vdc-cluster
-   sudo ./cluster.sh shutdown
+   sudo bash <repo>/provider/ops/reconcile_guests.sh            # dry run: list orphans
+   sudo bash <repo>/provider/ops/reconcile_guests.sh --apply    # remove orphans and restart dnsmasq
    ```
-3. **Bring the cluster back up** (either automatically via `autostart on` at boot, or manually):
-   - `<lab-pc>`: `sudo ./cluster.sh boot`
-   - `PC 2..5`: `sudo ./cluster.sh boot`
-   - Confirm: `sudo ./cluster.sh hubctl nodes` shows `10/10` `Ready`, `sudo ./cluster.sh edge status` lists all ports, and `systemctl is-active vdc-containers vdc-portal vdc-meter` returns `active`.
+   *(Removing orphans prevents duplicate MAC/IP collisions with replacement container hosts created while the laptop was offline.)*
+3. **Run `python3 paas/paas.py heal saas` once more** if any host key mismatch occurs, removing stale entries from `vdc-containers/state/known_hosts` with `ssh-keygen -f vdc-containers/state/known_hosts -R <host-ip>`.
+4. **Record the incident and recovery duration** in [team-log.md](team-log.md).
 
 ---
 
-## Procedure 6: CI Runner and Local Edge on the Hub Host
+## Procedure 5: Shutdown, Reboot & Hub Start-Up Checklist
 
-The GitHub Actions runner `lab-pc-runner` (labels `self-hosted, vdc`) runs on `<lab-pc>` as the hub
-host's user, in `~/actions-runner`, as the systemd service
-`actions.runner.<owner>-<repo>.lab-pc-runner`. Docker, Ansible (`community.general`) and Python are
-already on that PC. Repository variables: `VDC_API=http://<lab-pc>:36100`,
-`PAAS_URL=http://<lab-pc>:<paas campus port>`, `IAC_LAB=<kit>/iac-lab`; secrets: `VDC_USER`,
-`VDC_PASS`, `PAAS_TOKEN`, `SAAS_SECRET`, `VDC_SSH_KEY` (the private half of
-`~/.ssh/vdc_paas_ed25519`, the dedicated IaC key without passphrase — never a personal key).
+1. **Shut down worker laptops first (`<laptop-2..5>`):** `sudo ./cluster.sh shutdown`.
+2. **Shut down `<lab-pc>` last:** `sudo ./cluster.sh shutdown`.
+3. **Power on.** Hub services start automatically via systemd:
 
-The edge's campus ports are DNAT rules in `PREROUTING`, so they only apply to traffic that arrives
-from the campus network, not to programs on `<lab-pc>` itself. One rule lets the runner use the same
-campus addresses as any outside client (the kit is not changed; `edge sync` keeps refilling the
-chain):
+   | Component | Startup Mechanism |
+   |---|---|
+   | Underlay NIC (`enp3s0`, no IP) | `/etc/NetworkManager/conf.d/99-vdc-underlay.conf` (`unmanaged-devices=interface-name:enp3s0`); campus uplink over `wlan0` |
+   | `br-under`, `hub`, `hv101`, edge, Cloud API | `./cluster.sh autostart on` → `vdc-cluster.service` (`./cluster.sh boot`) |
+   | Web Portal (`:8080`) | `vdc-portal.service` (`--public-api http://<lab-pc>:36100`) |
+   | Container Service (`:8091`) | `vdc-containers.service` (`--host-flavor container-host --host-image alpine --max-hosts 6`) |
+   | Metering Loop (5-minute interval) | `vdc-meter.service` (`provider/pricing.json`) |
 
-```bash
-sudo iptables -t nat -C OUTPUT -d <lab-pc>/32 -p tcp -m comment --comment vdc-local-edge -j VDC-EDGE 2>/dev/null \
-  || sudo iptables -t nat -I OUTPUT -d <lab-pc>/32 -p tcp -m comment --comment vdc-local-edge -j VDC-EDGE
-```
+4. **Verify on `<lab-pc>`:**
+   ```bash
+   ip -br a | grep -E "enp3s0|br-under|wlan0"
+   sudo ./cluster.sh hubctl nodes
+   sudo ./cluster.sh edge status
+   systemctl is-active vdc-cluster vdc-portal vdc-containers vdc-meter
+   ```
+   If `<lab-pc>` receives a new campus IP, update `--public-api` in `vdc-portal.service` (or re-run `provider/catalog/install_catalog_services.sh`), restart `cloud` + `edge`, and update the GitHub repository variables `VDC_API` and `PAAS_URL`.
 
-Run it again after a reboot of `<lab-pc>` (after `./cluster.sh edge up`). Before `edge down`, remove
-it (`iptables -t nat -D OUTPUT ...` with the same arguments), otherwise the kit cannot delete the
-now-referenced `VDC-EDGE` chain.
+---
 
-Check: `systemctl is-active actions.runner.*lab-pc-runner*`, the runner shows *online* under
-Settings → Actions → Runners, and `curl http://<lab-pc>:<paas campus port>/health` from `<lab-pc>`
-answers `200`.
+## Procedure 6: CI/CD Runner on `<campus-pc>`
+
+The GitHub Actions self-hosted runner (`petruk`, labels `self-hosted, Linux, X64, vdc`) runs on `<campus-pc>` outside the cluster as a systemd service installed via `paas/runner/setup_runner.sh` (Docker, Ansible + `community.general`, Python, and `iac-lab` at `/opt/cloud2023/iac-lab`). Because it connects strictly over `<lab-pc>`'s published campus ports, no special routing rules are required on `<lab-pc>`.
+
+- **Repository variables:** `VDC_API` (`http://<lab-pc>:36100`), `PAAS_URL` (`http://<lab-pc>:47001`), `IAC_LAB` (`/opt/cloud2023/iac-lab`), `PAAS_VDC_API` (fixed internal API URL for `paasctrl`).
+- **Repository secrets:** `VDC_USER`, `VDC_PASS`, `PAAS_TOKEN`, `SAAS_SECRET`, `SAAS_DATABASE_URL`, `VDC_SSH_KEY` (private half of `~/.ssh/vdc_paas_ed25519`, stored with LF line endings).
+- **Verification:** `systemctl is-active 'actions.runner.*'` on `<campus-pc>`, runner shows **Online** under *Settings → Actions → Runners*, and `curl -fsS http://<lab-pc>:47001/health` returns `200`.
+
+---
 
 ## Troubleshooting Quick Reference
 
-| Symptom | Cause | Fix |
+| Symptom | Cause | Resolution |
 |---|---|---|
-| `state/trace.d/ip: No such file or directory` | Two `cluster.sh` commands ran at once on the same host | Wait for the first command to exit; if `vdc-cluster.service` failed, run `sudo systemctl start vdc-cluster.service` |
-| `mtu-check` fails on worker | Underlay switch drops >1500B frames or `enp6s19` has an IP | Remove IP from uplink NIC, verify switch MTU `1600`, re-run `sudo ./cluster.sh net-up` |
-| Spoke stays `NotReady` | Cable unplugged, `br-under` down, or `lab-agent` stopped | On worker: `sudo ./cluster.sh list`, `sudo ./cluster.sh mtu-check`, `sudo ./cluster.sh ssh hv<ID>01 lab-agent status` |
-| `ssh -p 460xx` warns host key changed | Port reused by a recreated VM | `ssh-keygen -R "[<lab-pc>]:460xx"` (Ansible uses `.vdc_known_hosts`; remove stale file before rerun) |
-| Jump host `45222` times out to spoke guests | Known kit `lab_fw` `skuid` Geneve bug (Rule 1: do not patch kit) | Use direct per-guest SSH port `ssh -p 460xx <user>@<lab-pc>` from `GET /tenant/access` |
-| `paas.py` router reload falls back to recreate | Known kit `vdc-host` `need()` arg-count bug (Rule 1: do not patch kit) | Handled automatically by `paas/router.py` (`ensure_router()` recreates router on same campus port) |
+| `state/trace.d/ip: No such file or directory` | Two `cluster.sh` commands ran concurrently on the same host | Wait for the first command to exit; if `vdc-cluster.service` failed, run `sudo systemctl start vdc-cluster.service` |
+| `mtu-check` fails on worker | Underlay NIC acquired a DHCP IP or cable/switch link is down | Flush IP from `<UPLINK_NIC>`, confirm `UNDERLAY_MTU=1500`, and re-run `sudo ./cluster.sh net-up` |
+| Spoke stays `NotReady` | Cable unplugged, `br-under` down, or `lab-agent` stopped | On worker: run `sudo bash <repo>/provider/ops/re_up.sh` or check `sudo ./cluster.sh ssh hv<ID>01 lab-agent status` |
+| `ssh -p 460xx` warns host key changed | Campus SSH port was reused by a recreated VM | Run `ssh-keygen -R "[<lab-pc>]:460xx"` (for Ansible, remove `.vdc_known_hosts` before rerunning) |
+| Jump host `:45222` times out to spoke guests | Known kit `lab_fw` `skuid` Geneve limitation (Rule 1: do not patch kit) | Use the direct per-guest SSH port `ssh -p 460xx <user>@<lab-pc>` from `GET /tenant/access` |
+| `paas.py` router reload falls back to recreate | Known kit `vdc-host` `need()` arg-count limitation (Rule 1: do not patch kit) | Handled automatically by `paas/router.py` (`ensure_router()` recreates the router on the same campus port) |
+| Cloud API stalls with SQLite lock | Concurrent API calls held a stale SQLite lock on `<lab-pc>` | On `<lab-pc>`: `sudo ./cluster.sh cloud stop && sudo ./cluster.sh cloud start` |

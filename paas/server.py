@@ -30,12 +30,60 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "provider"))
 
 import paas as paas_core  # noqa: E402
-from router import campus_address, internal_address, is_public  # noqa: E402
+from router import campus_address, is_public  # noqa: E402
 from vdc_client import ApiError, Vdc  # noqa: E402
 
 DEFAULT_BIND = "0.0.0.0"
 DEFAULT_PORT = 8095
 MAX_BODY_BYTES = 1024 * 1024
+
+
+def _list_apps(vdc):
+    listing = []
+    ports = vdc.api("GET", "/tenant/ports") or []
+    for app, info in sorted(paas_core.apps(vdc).items()):
+        router = info["router"]
+        show_public = router is not None and is_public(router) and not paas_core.is_routerless(info)
+        listing.append({
+            "app": app,
+            "replicas": len(info["replicas"]),
+            "router": router["status"] if router else "none",
+            "address": campus_address(vdc, router, ports) if show_public else "-",
+            "internal": paas_core.app_internal_address(info),
+        })
+    return listing
+
+
+def _parse_deploy_body(body):
+    is_demo = bool(body.get("demo"))
+    image = body.get("image")
+    if is_demo == bool(image):
+        raise paas_core.AppError("give image or demo=true, not both")
+    env = body.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise paas_core.AppError("env must be an object")
+    links = body.get("links")
+    if links is not None and not isinstance(links, dict):
+        raise paas_core.AppError("links must be an object {VAR: app}")
+    start_links = body.get("start_links")
+    if start_links is not None and not isinstance(start_links, dict):
+        raise paas_core.AppError("start_links must be an object {VAR: app}")
+    if is_demo:
+        port = int(body.get("port") or paas_core.DEMO_PORT)
+        image, command = paas_core.DEMO_IMAGE, paas_core.demo_command(port)
+    else:
+        port, command = int(body.get("port") or 80), None
+    return {
+        "image": image,
+        "replicas": int(body.get("replicas", 1)),
+        "port": port,
+        "command": command,
+        "env": env,
+        "mem_mb": int(body.get("mem_mb", paas_core.REPLICA_MEM_MB)),
+        "internal": bool(body.get("internal")),
+        "links": links,
+        "start_links": start_links,
+    }
 
 
 class PaaSServer(ThreadingHTTPServer):
@@ -120,18 +168,7 @@ class PaaSHandler(BaseHTTPRequestHandler):
         def run():
             vdc = self.server.vdc_factory()
             if parts == ["apps"]:
-                listing = []
-                ports = vdc.api("GET", "/tenant/ports") or []
-                for app, info in sorted(paas_core.apps(vdc).items()):
-                    router = info["router"]
-                    listing.append({
-                        "app": app,
-                        "replicas": len(info["replicas"]),
-                        "router": router["status"] if router else "none",
-                        "address": campus_address(vdc, router, ports) if is_public(router) else "-",
-                        "internal": internal_address(router),
-                    })
-                return 200, {"apps": listing}
+                return 200, {"apps": _list_apps(vdc)}
 
             if len(parts) == 3 and parts[0] == "apps" and parts[2] == "logs":
                 app = parts[1]
@@ -163,25 +200,9 @@ class PaaSHandler(BaseHTTPRequestHandler):
             vdc = self.server.vdc_factory()
 
             if action == "deploy":
-                is_demo = bool(body.get("demo"))
-                image = body.get("image")
-                if is_demo == bool(image):
-                    raise paas_core.AppError("give image or demo=true, not both")
-                replicas = int(body.get("replicas", 1))
-                mem_mb = int(body.get("mem_mb", paas_core.REPLICA_MEM_MB))
-                env = body.get("env")
-                if env is not None and not isinstance(env, dict):
-                    raise paas_core.AppError("env must be an object")
-                if is_demo:
-                    port = int(body.get("port") or paas_core.DEMO_PORT)
-                    image = paas_core.DEMO_IMAGE
-                    command = paas_core.demo_command(port)
-                else:
-                    port = int(body.get("port") or 80)
-                    command = None
-                addr = paas_core.deploy(vdc, app, image, replicas, port, command=command, env=env, mem_mb=mem_mb,
-                                        internal=bool(body.get("internal")))
-                return 200, {"app": app, "replicas": replicas, "address": addr}
+                opts = _parse_deploy_body(body)
+                addr = paas_core.deploy(vdc, app, **opts)
+                return 200, {"app": app, "replicas": opts["replicas"], "address": addr}
 
             if action == "scale":
                 if "replicas" not in body:
@@ -235,12 +256,16 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Run the PaaS HTTP API server")
     ap.add_argument("--bind", default=os.environ.get("PAAS_BIND", DEFAULT_BIND))
     ap.add_argument("--port", type=int, default=int(os.environ.get("PAAS_PORT", str(DEFAULT_PORT))))
+    ap.add_argument("--spec-file", default=os.environ.get("PAAS_SPEC_FILE", "/var/lib/vdc-paas/apps.json"),
+                    help="where each app's spec is kept, so heal can rebuild an app whose containers are gone")
     args = ap.parse_args(argv)
     Vdc.from_env()
+    paas_core.SPEC_FILE = args.spec_file
     token = os.environ.get("PAAS_TOKEN", "")
     srv = make_server(bind=args.bind, port=args.port, token=token)
     auth_mode = "Bearer token" if token else "OPEN (set PAAS_TOKEN to require auth)"
-    print(f"vdc-paas API listening on http://{args.bind}:{args.port} ({auth_mode})", flush=True)
+    print(f"vdc-paas API listening on http://{args.bind}:{args.port} ({auth_mode}), specs in {args.spec_file}",
+          flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

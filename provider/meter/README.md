@@ -1,26 +1,8 @@
-# Metering and billing
+# Metering and Billing
 
-> Prices for everything the cloud sells, and the meter that measures it: VM-hours, container vCPU-hours, tunnel-hours, and the usage of each app and customer on the platform.
+> Pricing configuration and usage metering for virtual machines, containers, public tunnels, platform applications, and SaaS customers.
 
-**Assignment reference:**
-- "Set prices for every flavor. Configure vdc_meter.py with at least VM-hours, container vCPU-hours and tunnel-hours; run --check, then the loop."
-- "Metering: app-hours and requests per PaaS app, and usage per SaaS customer, as vdc_meter.py command metrics."
-- "usage reports at three levels (VM-hours, container-hours, app requests)"; "three levels of metering add up".
-- Report: "Contribution ledger: for each laptop, the VM-hours it hosted vs the VM-hours its owner's work used."
-
-**Owner:** Metering and billing; Metering for PaaS and SaaS.
-
-## Table of Contents
-
-- [Background](#background)
-- [Prices](#prices)
-- [Metrics](#metrics)
-- [Install](#install)
-- [Usage](#usage)
-- [Metering contract](#metering-contract)
-- [Files](#files)
-
-## Background
+## Overview
 
 The kit bills every running VM at its machine type's price per hour. `vdc_meter.py` (kit folder
 `vdc-portal`) adds further metrics, each with its own price: it asks the cloud API every 5 minutes
@@ -32,11 +14,11 @@ systemd service.
 metrics (`metrics`) and the source of each price (`pricing_basis`). `vdc_meter.py` reads it as its
 configuration; `set_flavors.py` applies the machine types to the cloud.
 
-## Prices
+## Pricing Schedule
 
 All prices are USD per hour, from AWS us-east-1 on-demand list prices (retrieved 2026-12-11).
 
-| What is sold | Price | Based on |
+| Resource | Rate (USD) | Pricing Basis |
 |---|---|---|
 | VM `tiny` (1 vCPU, 256 MB, 2 GB) | 0.0026 per hour | EC2 t3: 0.0104 per GiB of RAM per hour (t3.nano 0.5 GiB = 0.0052, t3.micro 1 GiB = 0.0104) |
 | VM `small` (1 vCPU, 512 MB, 5 GB) | 0.0052 per hour | same rate |
@@ -56,9 +38,9 @@ An example month (730 hours) for one tenant: a `small` VM all month (730 × 0.00
 container of 0.5 vCPU all month (0.5 × 730 × 0.04048 = 14.78) and a tunnel open 100 hours
 (100 × 0.0225 = 2.25) give an invoice of 20.83.
 
-## Metrics
+## Metered Metrics
 
-| Metric | Counts | Charged | Command |
+| Metric Name | Measured Quantity | Billing Rate | Collector Command |
 |---|---|---|---|
 | VM-hours (kit) | each running VM, per hour | machine type price | built into the kit |
 | `container-vcpu-hours` | vCPUs reserved by each running container, per hour | 0.04048 | `container_usage.py vcpu-hours` |
@@ -77,13 +59,13 @@ for requests without a customer).
 A container counts only while its host confirms it is running, so the containers of a laptop that
 left the cluster stop counting.
 
-## Install
+## Installation
 
 On the main PC, with the cloud and the container service running.
 
-| Step | Command | Expected result | If it fails |
+| Step | Command | Expected Result | Troubleshooting |
 |---|---|---|---|
-| 1. Price the machine types | `VDC_API=http://127.0.0.1:36100 VDC_USER=<provider account> VDC_PASS=<password> python3 provider/set_flavors.py` | one line per machine type: `created`, `changed` or `unchanged` | the message names the missing variable or the API's answer |
+| 1. Price the machine types | `VDC_API=http://127.0.0.1:36100 VDC_USER=<provider account> VDC_PASS=<password> python3 provider/catalog/set_flavors.py` | one line per machine type: `created`, `changed` or `unchanged` | the message names the missing variable or the API's answer |
 | 2. Container hosts on `container-host` | start `vdc_containers.py` with `--host-flavor container-host` | new container hosts use `container-host` | `machine type container-host (--host-flavor) does not exist`: run step 1 |
 | 3. Meter account | create a provider account for the meter; put `VDC_METER_USER=<name>` and `VDC_METER_PASSWORD=<password>` in `/etc/vdc-meter.env`, `chmod 600` | file readable by root only | the meter refuses accounts that are not providers |
 | 4. Check, then run the meter | `sudo provider/meter/install_meter.sh <kit>/vdc-portal` | the `--check` table (what each metric would charge now), then `vdc-meter` active | the check fails: its message names the metric and the reason; nothing is installed |
@@ -92,9 +74,9 @@ On the main PC, with the cloud and the container service running.
 Check: `systemctl status vdc-meter` is `active (running)`; after 5 minutes,
 `python3 <kit>/vdc-portal/vdc_meter.py --config provider/pricing.json --report` lists samples.
 
-## Usage
+## Usage & Reconciliation
 
-| Need | Where |
+| Task | Command or Portal Page |
 |---|---|
 | Usage report | `vdc_meter.py --config provider/pricing.json --report [--since DATE] [--until DATE] [--tenant NAME]`; console → Billing → Reports (CSV export) |
 | Invoice | console → Billing → Invoices: one per tenant and calendar month; print, save as PDF or export CSV |
@@ -103,7 +85,7 @@ Check: `systemctl status vdc-meter` is `active (running)`; after 5 minutes,
 
 **The three levels add up.** For one app and one period of the report:
 
-| Check | Holds when |
+| Verification Check | Expected Condition |
 |---|---|
 | VMs hold the containers | every hour with `container-hours` for a tenant has its `container-host` VMs in `vm-hours-by-node` (several containers share one host, so the numbers differ) |
 | containers ≥ app | `container-hours` ≥ `paas-app-replica-hours` (the router is a container too) |
@@ -112,12 +94,12 @@ Check: `systemctl status vdc-meter` is `active (running)`; after 5 minutes,
 **Contribution ledger.** In the report, add up `vm-hours-by-node` per laptop (each laptop's nodes)
 for the VM-hours it hosted, and per tenant for the VM-hours each person's work used.
 
-## Metering contract
+## Platform & Application Metering Contract
 
 What the platform and the application must keep so their usage is counted
 (`app_usage.py` reads it; `paas/paas.py` follows it):
 
-| Item | Rule |
+| Component | Required Format |
 |---|---|
 | Replica containers | `<app>-<n>`, app name of lowercase letters and digits |
 | Router container | `<app>-router`, one per app |
@@ -129,10 +111,10 @@ is replaced before the next round are not counted.
 
 ## Files
 
-| File | Purpose |
+| File Path | Responsibility |
 |---|---|
 | `../pricing.json` | machine types, metrics, prices and their sources |
-| `../set_flavors.py` | makes the cloud's machine types match `pricing.json` |
+| `../catalog/set_flavors.py` | makes the cloud's machine types match `pricing.json` |
 | `install_meter.sh` | runs `vdc_meter.py --check`, then installs the meter as the systemd service `vdc-meter` |
 | `meter_api.py` | the commands' shared calls to the cloud API and the container service |
 | `container_usage.py` | container vCPU-hours and container-hours per tenant |

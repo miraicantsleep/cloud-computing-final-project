@@ -35,6 +35,7 @@ env:
   VDC_PASS: ${{ secrets.VDC_PASS }}
   PAAS_TOKEN: ${{ secrets.PAAS_TOKEN }}
   VDC_SSH_DIRECT: ${{ vars.VDC_SSH_DIRECT }}
+  PAAS_VDC_API: ${{ vars.PAAS_VDC_API }}
   IAC_LAB: ${{ vars.IAC_LAB || '/opt/cloud2023/iac-lab' }}
   ANSIBLE_FORCE_COLOR: "1"
 

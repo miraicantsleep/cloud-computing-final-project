@@ -17,10 +17,6 @@ def router_name(app):
     return f"{app}-router"
 
 
-def campus_address(router):
-    return (router["ports"][0].get("connect") if router and router.get("ports") else None) or "-"
-
-
 def nginx_conf(upstreams, listen_port=ROUTER_PORT):
     """Build NGINX config preserving PaaS metering logs and upstream failover."""
     servers = "".join(
@@ -89,8 +85,8 @@ def is_public(router):
 
 def internal_address(router):
     """<host address>:<host port> of the router, reachable from the tenant's own subnet."""
-    if not router or not router.get("address") or not router.get("ports"):
-        return None
+    if not router or not router.get("address") or not router.get("ports") or not router["ports"][0].get("host_port"):
+        return None     # still creating: no host port yet
     return f"{router['address']}:{router['ports'][0]['host_port']}"
 
 
@@ -116,18 +112,23 @@ def campus_address(vdc, router, ports=None):
     return p.get("connect") if p else "-"
 
 
+def _delete_port_if_exists(vdc, campus_port):
+    try:
+        vdc.api("DELETE", f"/tenant/ports/{int(campus_port)}")
+    except ApiError as e:
+        if e.status != 404:
+            raise
+
+
 def ensure_campus_port(vdc, router, campus_port=None):
     """Point a tenant port at the router: reuse campus_port when given (after a move), else book one."""
+    target, host_port = router["address"], int(router["ports"][0]["host_port"])
     for p in vdc.api("GET", "/tenant/ports") or []:
         if campus_port and int(p.get("campus_port", -1)) == int(campus_port):
-            if p.get("target") == router["address"] and int(p.get("port", -1)) == int(router["ports"][0]["host_port"]):
+            if p.get("target") == target and int(p.get("port", -1)) == host_port:
                 return p
-            try:
-                vdc.api("DELETE", f"/tenant/ports/{int(campus_port)}")
-            except ApiError as e:
-                if e.status != 404:
-                    raise
-    body = {"target": router["address"], "port": int(router["ports"][0]["host_port"]), "protocol": "tcp"}
+            _delete_port_if_exists(vdc, campus_port)
+    body = {"target": target, "port": host_port, "protocol": "tcp"}
     if campus_port:
         body["campus_port"] = int(campus_port)
     return vdc.api("POST", "/tenant/ports", body)
@@ -136,11 +137,7 @@ def ensure_campus_port(vdc, router, campus_port=None):
 def release_campus_port(vdc, router):
     p = find_campus_port(vdc, router)
     if p:
-        try:
-            vdc.api("DELETE", f"/tenant/ports/{int(p['campus_port'])}")
-        except ApiError as e:
-            if e.status != 404:
-                raise
+        _delete_port_if_exists(vdc, p["campus_port"])
 
 
 def reload_router(vdc, app, upstreams):

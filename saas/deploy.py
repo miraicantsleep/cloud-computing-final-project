@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""Deploy, smoke-test, back up and roll back CloudNotes, using only the PaaS CLI (paas/paas.py).
+"""Deploy, smoke-test, back up and roll back Note App, using only the PaaS CLI (paas/paas.py).
 
 Rule 2: this script calls the PaaS CLI and the app's own HTTP endpoints; it never calls hubctl,
 docker, the cloud API or the container service directly.
 
-The data lives in one store app (the same image with SAAS_ROLE=store), deployed on the PaaS as an
-internal app. Every replica of the web app gets SAAS_STORE_URL pointing at it, so all replicas read and
-write one copy of the data.
+When SAAS_DATABASE_URL (or DATABASE_URL) is set in the environment, every replica connects directly
+to the shared PostgreSQL database (e.g. Supabase) so all replicas stay in sync with no separate
+store container. Use --db-schema to isolate staging and production tables in the same database.
 
-    python3 saas/deploy.py store STORE IMAGE                 create the store app once (never replaced)
-    python3 saas/deploy.py deploy APP IMAGE --store STORE [--replicas N] [--smoke] [--e2e-isolation]
+    python3 saas/deploy.py deploy APP IMAGE [--db-schema SCHEMA] [--replicas N] [--smoke] [--e2e-isolation]
     python3 saas/deploy.py smoke URL [--e2e-isolation]
     python3 saas/deploy.py backup APP --out FILE              copy the whole store through the app
     python3 saas/deploy.py restore APP FILE                   load a backup into the store
-    python3 saas/deploy.py repoint APP --store STORE          after the store moved: update SAAS_STORE_URL
-    python3 saas/deploy.py rollback APP PREV_IMAGE --store STORE
+    python3 saas/deploy.py rollback APP PREV_IMAGE [--db-schema SCHEMA]
 
-SAAS_SECRET (environment) is the token-signing key and the store key; give the same value every time.
+SAAS_SECRET (environment) is the token-signing key; give the same value every time.
 """
 import argparse
 import json
@@ -32,7 +30,7 @@ import uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PAAS_CLI = os.path.abspath(os.path.join(HERE, "..", "paas", "paas.py"))
 APP_NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,23}$")
-STORE_MEM_MB = 200
+STORE_MEM_MB = 400      # more than half a container host: two store copies never share a host
 
 
 class DeployError(Exception):
@@ -145,7 +143,7 @@ def smoke_test(base_url, e2e_isolation=False, timeout=60, require_shared=False):
         raise DeployError(f"replica {payload.get('replica')} uses a local store, not the shared one")
 
     st_ui, _, ui_body = http_req(f"{base}/", timeout=10)
-    if st_ui != 200 or "CloudNotes" not in str(ui_body):
+    if st_ui != 200 or "Note App" not in str(ui_body):
         raise DeployError(f"smoke UI check failed: status={st_ui}")
 
     if not e2e_isolation:
@@ -195,11 +193,16 @@ def smoke_test(base_url, e2e_isolation=False, timeout=60, require_shared=False):
             "replicas_seen": sorted(r for r in replicas if r)}
 
 
-def deploy_via_paas(paas_cli, app, image, replicas, port, env=None, mem_mb=None, internal=False):
+def deploy_via_paas(paas_cli, app, image, replicas, port, env=None, mem_mb=None, internal=False, links=None,
+                    start_links=None):
     validate_app_name(app)
     args = ["deploy", app, image, "--replicas", str(replicas), "--port", str(port)]
     for k, v in sorted((env or {}).items()):
         args += ["--env", f"{k}={v}"]
+    for var, target in sorted((links or {}).items()):
+        args += ["--link", f"{var}={target}"]
+    for var, target in sorted((start_links or {}).items()):
+        args += ["--start-link", f"{var}={target}"]
     if mem_mb:
         args += ["--mem-mb", str(mem_mb)]
     if internal:
@@ -214,27 +217,56 @@ def cmd_store(args):
         # never redeployed here: a new container would start with an empty SQLite file
         print(f"store {args.store} exists: {store_url(args.paas_cli, args.store)}")
         return 0
-    deploy_via_paas(args.paas_cli, args.store, args.image, 1, 80, internal=True, mem_mb=STORE_MEM_MB,
-                    env={"SAAS_ROLE": "store", "SAAS_SECRET": secret(), "SAAS_DB_PATH": "/data/cloudnotes.db"})
+    env = {"SAAS_ROLE": "store", "SAAS_SECRET": secret(), "SAAS_DB_PATH": "/data/noteapp.db"}
+    start_links = None
+    if getattr(args, "peer", None):
+        store_url(args.paas_cli, args.peer)          # the peer must exist
+        # a start link, not a plain link: resolved again whenever heal recreates this store (so it finds
+        # its peer at the peer's current address) but never rolled into a running store, which would
+        # start it empty
+        start_links = {"SAAS_PEER_URL": args.peer}
+    deploy_via_paas(args.paas_cli, args.store, args.image, 1, 80, internal=True, mem_mb=STORE_MEM_MB, env=env,
+                    start_links=start_links)
     print(f"store {args.store} created: {store_url(args.paas_cli, args.store)}")
     return 0
 
 
+def database_url():
+    return (os.environ.get("SAAS_DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip()
+
+
 def app_env(args):
     env = {"SAAS_SECRET": secret()}
-    if args.store:
-        env["SAAS_STORE_URL"] = store_url(args.paas_cli, args.store)
+    dsn = database_url()
+    if dsn:
+        env["SAAS_DATABASE_URL"] = dsn
+        if getattr(args, "db_schema", None):
+            env["SAAS_DB_SCHEMA"] = args.db_schema
     return env
 
 
+def app_links(args):
+    if database_url() or not getattr(args, "store", None):
+        return None
+    links = {}
+    for var, store in (("SAAS_STORE_URL", args.store), ("SAAS_STORE_URL_2", getattr(args, "store2", None))):
+        if store:
+            store_url(args.paas_cli, store)         # fails early when the store app is missing
+            links[var] = store
+    return links
+
+
 def cmd_deploy(args):
-    deploy_via_paas(args.paas_cli, args.app, args.image, args.replicas, args.port, env=app_env(args),
-                    mem_mb=args.mem_mb)
+    env = app_env(args)
+    links = app_links(args)
+    deploy_via_paas(args.paas_cli, args.app, args.image, args.replicas, args.port, env=env,
+                    mem_mb=args.mem_mb, links=links)
     url = app_url(args.paas_cli, args.app)
     print(f"deployed {args.app} image={args.image} replicas={args.replicas} url={url}")
     if args.smoke:
+        require_shared = bool("SAAS_DATABASE_URL" in env or links)
         res = smoke_test(url, e2e_isolation=args.e2e_isolation, timeout=args.timeout,
-                         require_shared=bool(args.store))
+                         require_shared=require_shared)
         print(f"smoke OK: {json.dumps(res)}")
     return 0
 
@@ -246,9 +278,13 @@ def cmd_smoke(args):
 
 
 def cmd_rollback(args):
-    deploy_via_paas(args.paas_cli, args.app, args.prev_image, args.replicas, args.port, env=app_env(args))
+    env = app_env(args)
+    links = app_links(args)
+    deploy_via_paas(args.paas_cli, args.app, args.prev_image, args.replicas, args.port, env=env,
+                    links=links)
     url = app_url(args.paas_cli, args.app)
-    res = smoke_test(url, e2e_isolation=False, timeout=args.timeout, require_shared=bool(args.store))
+    require_shared = bool("SAAS_DATABASE_URL" in env or links)
+    res = smoke_test(url, e2e_isolation=False, timeout=args.timeout, require_shared=require_shared)
     print(f"rolled back {args.app} to {args.prev_image} url={url} health={res['health']}")
     return 0
 
@@ -293,19 +329,22 @@ def cmd_repoint(args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(description="Deploy CloudNotes SaaS via the PaaS CLI")
+    p = argparse.ArgumentParser(description="Deploy Note App SaaS via the PaaS CLI")
     p.add_argument("--paas-cli", default=DEFAULT_PAAS_CLI)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    st = sub.add_parser("store", help="create the shared store app once")
+    st = sub.add_parser("store", help="create a legacy shared store app once")
     st.add_argument("store")
     st.add_argument("image")
+    st.add_argument("--peer", help="the other store copy: an empty store copies its data from it at start")
     st.set_defaults(func=cmd_store)
 
     d = sub.add_parser("deploy", help="deploy or rolling-update the app, then optionally smoke-test it")
     d.add_argument("app")
     d.add_argument("image")
-    d.add_argument("--store", help="store app whose internal address goes into SAAS_STORE_URL")
+    d.add_argument("--store", help="legacy store app whose internal address goes into SAAS_STORE_URL")
+    d.add_argument("--store2", help="legacy second store copy for SAAS_STORE_URL_2")
+    d.add_argument("--db-schema", help="PostgreSQL schema name (sets SAAS_DB_SCHEMA, e.g. staging or public)")
     d.add_argument("--replicas", type=int, default=2)
     d.add_argument("--port", type=int, default=80)
     d.add_argument("--mem-mb", type=int)
@@ -339,6 +378,8 @@ def build_parser():
     rb.add_argument("app")
     rb.add_argument("prev_image")
     rb.add_argument("--store")
+    rb.add_argument("--store2")
+    rb.add_argument("--db-schema", help="PostgreSQL schema name (sets SAAS_DB_SCHEMA)")
     rb.add_argument("--replicas", type=int, default=2)
     rb.add_argument("--port", type=int, default=80)
     rb.add_argument("--timeout", type=int, default=90)
