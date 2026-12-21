@@ -9,7 +9,7 @@ This document defines the provider's scheduler policy, container-host limits, an
 | Setting | Value | Reason |
 | --- | --- | --- |
 | `SCHED_MODE` | `active` | Enforces the chosen policy on every VM/container-host placement (kit default `shadow` only logs). |
-| `SCHED_DEFAULT` | `spreadok` | Ranks by fewest tenant guests per laptop, then per spoke, then most free RAM. Excludes `hv202`/`hv203` (do not boot guests). |
+| `SCHED_DEFAULT` | `spreadok` | Ranks by fewest tenant guests per laptop, then per spoke, then most free RAM (with optional `SKIP` node exclusion). |
 
 ### Apply & Verify (on the hub host)
 ```bash

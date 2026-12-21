@@ -73,7 +73,7 @@ Run [00-preflight.sh](00-preflight.sh) before the session begins to confirm ever
 
 | Pulled Laptop | Workloads Hosted | Expected User Impact | Recovery Action |
 |---|---|---|---|
-| `<laptop-2>` (`hv201`) | `d1test` container host | **Zero downtime** on *Note App* | Show `hubctl nodes` marking `hv201` `NotReady`; no SaaS action needed |
+| `<laptop-2>` (`hv201`–`203`) | `d1test` container host | **Zero downtime** on *Note App* | Show `hubctl nodes` marking `hv201`–`203` `NotReady`; no SaaS action needed |
 | `<laptop-3>` (`hv303`–`304`) | `paasctrl` (PaaS API VM) | **Zero downtime** on *Note App* (both replicas and router keep serving) | Keep `05-laptop-pull.sh probe` running; use `./script/05-laptop-pull.sh heal --direct` if manual heal is needed, and rebuild `paasctrl` via `paas-infra-pipeline` or `./paas/iac/bootstrap.sh` |
 | `<laptop-4>` (`hv401`–`404`) | `saas-1` replica | **Zero downtime** (`saas-router` fails over immediately to `saas-2` on `<laptop-5>`) | `autoscaler.py --heal` (or `./script/05-laptop-pull.sh heal`) replaces `saas-1` on a healthy spoke |
 | `<laptop-5>` (`hv501`–`502`) | `saas-2` replica | **Zero downtime** (`saas-router` fails over immediately to `saas-1` on `<laptop-4>`) | `autoscaler.py --heal` (or `./script/05-laptop-pull.sh heal`) replaces `saas-2` on a healthy spoke |

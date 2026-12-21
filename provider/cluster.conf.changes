@@ -32,11 +32,11 @@ diff --git a/vdc-cluster/cluster.conf b/vdc-cluster/cluster.conf
 -SCHED_MODE=shadow               # log policy choice only
 -SCHED_DEFAULT=spread            # spread guests across spokes and laptops
 +SCHED_MODE=active               # enforce active placement policy
-+SCHED_DEFAULT=spreadok          # provider/scheduler/spreadok.sh: laptop-first spread, excludes hv202/hv203
++SCHED_DEFAULT=spreadok          # provider/scheduler/spreadok.sh: laptop-first spread across physical hosts
 
 # Physical 5-laptop host-ID and address plan (underlay 10.20.0.0/16, MTU 1500; overlay 10.<vni>.20.0/24, MTU 1450):
 #   Host 1 <lab-pc>   (main, fixed):    HOST_ID=1  LABPC_IP=10.20.1.1  nodes: hub (10.20.0.2), hv101 (10.20.1.101)
-#   Host 2 <laptop-2> (worker):         HOST_ID=2  LABPC_IP=10.20.2.1  nodes: hv201 (10.20.2.101); hv202-203 excluded by spreadok
+#   Host 2 <laptop-2> (worker):         HOST_ID=2  LABPC_IP=10.20.2.1  nodes: hv201-203 (10.20.2.101-103)
 #   Host 3 <laptop-3> (worker):         HOST_ID=3  LABPC_IP=10.20.3.1  nodes: hv303-304 (10.20.3.103-104)
 #   Host 4 <laptop-4> (worker):         HOST_ID=4  LABPC_IP=10.20.4.1  nodes: hv401-404 (10.20.4.101-104)
 #   Host 5 <laptop-5> (worker):         HOST_ID=5  LABPC_IP=10.20.5.1  nodes: hv501-502 (10.20.5.101-102)

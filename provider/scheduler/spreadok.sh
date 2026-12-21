@@ -8,19 +8,18 @@
 #   1. fewest guests of the tenant on the same PC (laptop)    -> a pulled laptop takes as little as possible
 #   2. fewest guests of the tenant on the node
 #   3. most RAM left after the guest
-# It never places on the nodes in SKIP: hv202 and hv203 (laptop 2) do not boot guests (boot tests of
-# 2026-12-19, before and after a restart of that laptop). Remove a node from SKIP once it does.
+# Optional node exclusion via SKIP env var during maintenance.
 #
 # Install:  sudo ./cluster.sh sched install <repo>/provider/scheduler/spreadok.sh
 # Default:  SCHED_DEFAULT=spreadok in cluster.conf, then ./cluster.sh sched mode active
 # Built from the kit's scheduler/template.sh (same input, output and plumbing).
-exec awk -v skip="${SKIP:-hv202 hv203}" '
+exec awk -v skip="${SKIP:-}" '
 function v(i, k, d) {            # number of node i, or d when unknown ("-" or missing)
   if (!((i, k) in N) || N[i, k] == "-" || N[i, k] == "") return d
   return N[i, k] + 0
 }
 function policy_filter(i,   free) {
-  if ((" " skip " ") ~ (" " N[i, "name"] " ")) return "in SKIP: guests do not boot on this node"
+  if (skip != "" && (" " skip " ") ~ (" " N[i, "name"] " ")) return "in SKIP: excluded by operator"
   free = v(i, "mem_total", 0) - v(i, "reserve", 512) - v(i, "booked_mem", 0)
   if (free < R["mem"] + 0) return sprintf("booked RAM: %d MB free, needs %d", free, R["mem"])
   return ""
